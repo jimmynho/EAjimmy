@@ -158,8 +158,17 @@ function create(db) {
   }
 
   // Envoie une notification à tous les appareils actifs d'un compte (sans bloquer la requête).
+  // Envoi supplémentaire (application Android native, fcm-routes.js) : branché par setExtraSender.
+  let extraSender = null;
+  function setExtraSender(fn) { extraSender = typeof fn === 'function' ? fn : null; }
+
   async function sendTo(creatorId, { title, body, link = null, kind = 'info', tag = null, urgent = false, ttl, report = null } = {}) {
     if (!creatorId) return 0;
+    const extra = extraSender
+      ? Promise.resolve().then(() => extraSender(creatorId, { title: title || TITLES[kind] || 'Eaji', body, link, kind, tag, urgent, ttl })).catch(() => 0)
+      : Promise.resolve(0);
+    return (await sendWeb()) + (Number(await extra) || 0);
+    async function sendWeb() {
     try {
       const subs = await db.all(
         `SELECT s.id, s.endpoint, s.p256dh, s.auth FROM push_subscriptions s JOIN creators c ON c.id = s.creator_id
@@ -187,6 +196,7 @@ function create(db) {
       }
       return sent;
     } catch (e) { console.error('[Eaji] Notification appareil non envoyée :', e.message); return 0; }
+    }
   }
 
   function registerRoutes({ app, requireAuth, requireAdmin = null }) {
@@ -244,7 +254,7 @@ function create(db) {
     });
   }
 
-  return { sendTo, sendToAdmins, registerRoutes, vapidKeys };
+  return { sendTo, sendToAdmins, registerRoutes, vapidKeys, setExtraSender };
 }
 
 module.exports = { create, MIGRATIONS, TITLES, encryptPayload, vapidHeader, generateVapidKeys, endpointAllowed };

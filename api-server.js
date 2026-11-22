@@ -31,6 +31,7 @@ const extrasRoutes = require('./extras-routes');
 const chatRoutes = require('./chat-routes');
 const kycRoutes = require('./kyc-routes');
 const pushRoutes = require('./push-routes');
+const fcmRoutes = require('./fcm-routes'); // application Android native (Firebase)
 const watchRoutes = require('./watch-routes');
 const statusRoutes = require('./status-routes');
 const engageRoutes = require('./engage-routes');
@@ -294,6 +295,7 @@ async function runStartupMigrations() {
     ...kycRoutes.MIGRATIONS,
     // Notifications sur l'appareil, même écran verrouillé (push-routes.js).
     ...pushRoutes.MIGRATIONS,
+    ...fcmRoutes.MIGRATIONS,
     // Statuts de l'onglet Messages (status-routes.js).
     ...statusRoutes.MIGRATIONS,
     ...engageRoutes.MIGRATIONS,
@@ -367,6 +369,9 @@ const db = {
 // Notifications dans l'application (nouvel abonné, message, cadeau, paiement, live...).
 // Chaque notification part aussi sur le téléphone (Web Push), même écran verrouillé.
 const push = pushRoutes.create(db);
+// Les mêmes notifications partent aussi vers l'application Android native (Firebase), si FIREBASE_SERVICE_ACCOUNT est réglé.
+const fcm = fcmRoutes.create({ db, getSecret: () => SESSION_SECRET });
+push.setExtraSender(fcm.sendTo);
 const baseNotify = extrasRoutes.makeNotifier(db, push.sendTo);
 // Ce qui se passe dans « 👥 Groupes » (groupes et conversations avec les contacts du téléphone) reste dans Groupes :
 // les notifications (cloche et téléphone) ne montrent ni le texte, ni le vocal, ni le fichier, ni qui l'a envoyé.
@@ -2120,6 +2125,7 @@ statusRoutes.register({ app, db, requireAuth, createDownloadUrl, isBlockedBetwee
 const engage = engageRoutes.register({ app, db, requireAuth, requireAdminPrincipal, optionalViewerId, verifySessionToken, signSessionToken, notify, feedItems, security,
   createSession: (id, rq) => sessions.createSession(id, rq).catch(() => null) });
 push.registerRoutes({ app, requireAuth, requireAdmin });
+fcm.registerRoutes({ app, requireAuth, rateLimit });
 extrasRoutes.register({
   app, db, bcrypt, requireAuth, requireAdminPrincipal, requireAdminPermission, optionalViewerId, createDownloadUrl, isMonetizedCreator,
   trySendEmail, sendSms: SMS_PROVIDER_CONNECTED ? sendSmsReal : null, notify,
@@ -2476,6 +2482,7 @@ app.post('/api/calls/:id/answer', requireAuth, async (req, res) => {
     [String(req.body.answer || ''), req.params.id, req.creatorId]
   );
   if (!updated) return res.status(409).json({ error: 'L\'appelant a raccroché : cet appel n\'est plus disponible.' });
+  fcm.callStop(req.creatorId, req.params.id).catch(() => {}); // décroché ici : ses autres téléphones arrêtent de sonner
   res.json({ accepted: true });
 });
 // Chemins réseau trouvés après le début de l'appel (envoyés au fur et à mesure) : l'autre téléphone les essaie aussi.
@@ -2498,6 +2505,7 @@ app.post('/api/calls/:id/reject', requireAuth, async (req, res) => {
     "UPDATE calls SET status = 'rejected', ended_at = now(), updated_at = now() WHERE id = $1 AND callee_id = $2 AND status = 'ringing'",
     [req.params.id, req.creatorId]
   );
+  fcm.callStop(req.creatorId, req.params.id).catch(() => {}); // refusé ici : ses autres téléphones arrêtent de sonner
   res.json({ rejected: true });
 });
 
