@@ -321,6 +321,14 @@ async function runStartupMigrations() {
     // Une même publication envoyée deux fois (réseau qui coupe, nouvel essai automatique) n'est enregistrée qu'une fois.
     'ALTER TABLE content_items ADD COLUMN IF NOT EXISTS client_ref TEXT',
     'CREATE UNIQUE INDEX IF NOT EXISTS content_items_client_ref_idx ON content_items (creator_id, client_ref) WHERE client_ref IS NOT NULL',
+    // Réponses aux commentaires (un seul niveau) et « J'aime » sur chaque commentaire.
+    'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS parent_id UUID REFERENCES content_comments(id) ON DELETE CASCADE',
+    'CREATE INDEX IF NOT EXISTS content_comments_parent_idx ON content_comments (parent_id)',
+    `CREATE TABLE IF NOT EXISTS comment_likes (
+      comment_id UUID NOT NULL REFERENCES content_comments(id) ON DELETE CASCADE,
+      creator_id UUID NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (comment_id, creator_id))`,
     // Tâches qu'on peut confier (liste aussi dans ADMIN_TASKS plus bas).
     'ALTER TABLE admin_permissions DROP CONSTRAINT IF EXISTS admin_permissions_permission_check',
     `ALTER TABLE admin_permissions ADD CONSTRAINT admin_permissions_permission_check CHECK (permission IN (
@@ -1920,13 +1928,36 @@ app.delete('/api/content/:id/like', requireAuth, async (req, res) => {
 });
 
 app.get('/api/content/:id/comments', async (req, res) => {
+  // Connecté ou pas : la session sert seulement à savoir quels commentaires on a déjà aimés.
+  const v = optionalViewerId(req);
+  const me = /^[0-9a-f-]{36}$/i.test(String(v || '')) ? v : null;
   const comments = await db.all(
-    `SELECT cc.id, cc.text, cc.created_at, cc.creator_id, cr.name AS creator_name
+    `SELECT cc.id, cc.text, cc.created_at, cc.creator_id, cr.name AS creator_name, cc.parent_id,
+            (SELECT COUNT(*)::int FROM comment_likes l WHERE l.comment_id = cc.id) AS like_count,
+            ($2::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM comment_likes l WHERE l.comment_id = cc.id AND l.creator_id = $2::uuid)) AS liked_by_me
      FROM content_comments cc JOIN creators cr ON cr.id = cc.creator_id
      WHERE cc.content_id = $1 ORDER BY cc.created_at ASC`,
-    [req.params.id]
+    [req.params.id, me]
   );
   res.json({ comments });
+});
+
+// « J'aime » sur un commentaire (ou une réponse).
+app.post('/api/comments/:commentId/like', requireAuth, async (req, res) => {
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!UUID_RE.test(req.params.commentId)) return res.status(404).json({ error: 'Commentaire introuvable.' });
+  const cm = await db.query('SELECT id, creator_id FROM content_comments WHERE id = $1', [req.params.commentId]);
+  if (!cm) return res.status(404).json({ error: 'Commentaire introuvable.' });
+  await db.query('INSERT INTO comment_likes (comment_id, creator_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [cm.id, req.creatorId]);
+  const n = await db.query('SELECT COUNT(*)::int AS n FROM comment_likes WHERE comment_id = $1', [cm.id]);
+  res.status(201).json({ liked: true, likeCount: n ? n.n : 0 });
+});
+app.delete('/api/comments/:commentId/like', requireAuth, async (req, res) => {
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!UUID_RE.test(req.params.commentId)) return res.status(404).json({ error: 'Commentaire introuvable.' });
+  await db.query('DELETE FROM comment_likes WHERE comment_id = $1 AND creator_id = $2', [req.params.commentId, req.creatorId]);
+  const n = await db.query('SELECT COUNT(*)::int AS n FROM comment_likes WHERE comment_id = $1', [req.params.commentId]);
+  res.json({ liked: false, likeCount: n ? n.n : 0 });
 });
 
 app.post('/api/content/:id/comments', requireAuth, async (req, res) => {
@@ -1935,11 +1966,29 @@ app.post('/api/content/:id/comments', requireAuth, async (req, res) => {
   const target = await db.query('SELECT creator_id FROM content_items WHERE id = $1', [req.params.id]);
   if (!target) return res.status(404).json({ error: 'Contenu introuvable.' });
   if (await isBlockedBetween(req.creatorId, target.creator_id)) return res.status(403).json({ error: 'Tu ne peux pas commenter ce contenu.' });
+  // Réponse à un commentaire : elle se range sous le commentaire principal (un seul niveau de réponses).
+  let parentId = null, parent = null;
+  if (req.body.parentId) {
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (UUID_RE.test(String(req.body.parentId))) {
+      parent = await db.query('SELECT id, parent_id, creator_id FROM content_comments WHERE id = $1 AND content_id = $2', [req.body.parentId, req.params.id]);
+    }
+    if (!parent) return res.status(404).json({ error: 'Ce commentaire n\'existe plus.' });
+    if (await isBlockedBetween(req.creatorId, parent.creator_id)) return res.status(403).json({ error: 'Tu ne peux pas répondre à ce commentaire.' });
+    parentId = parent.parent_id || parent.id;
+  }
   const comment = await db.query(
-    'INSERT INTO content_comments (content_id, creator_id, text) VALUES ($1, $2, $3) RETURNING id',
-    [req.params.id, req.creatorId, text]
+    'INSERT INTO content_comments (content_id, creator_id, text, parent_id) VALUES ($1, $2, $3, $4) RETURNING id',
+    [req.params.id, req.creatorId, text, parentId]
   );
-  res.status(201).json({ commentId: comment.id });
+  if (parent && parent.creator_id !== req.creatorId) {
+    const who = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]).catch(() => null);
+    const name = (who && who.name) || 'Quelqu\'un';
+    const extrait = String(text).trim().slice(0, 80);
+    notify(parent.creator_id, 'commentaire', `💬 ${name} a répondu à ton commentaire : « ${extrait} »`, `post:${req.params.id}`,
+      { title: `💬 ${name}`, body: `A répondu à ton commentaire : ${extrait}` }).catch(() => {});
+  }
+  res.status(201).json({ commentId: comment.id, parentId });
 });
 
 // Supprimer son propre commentaire (sans supprimer son compte).
