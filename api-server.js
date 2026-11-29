@@ -1556,9 +1556,17 @@ app.post('/api/live/start', requireAuth, async (req, res) => {
   // Type de live : vidéo (par défaut), audio ou podcast (avec un titre d'épisode).
   const liveType = ['video', 'audio', 'podcast'].includes(req.body && req.body.type) ? req.body.type : 'video';
   const liveTitle = String((req.body && req.body.title) || '').trim().slice(0, 120) || null;
+  // Live payant (billet d'entrée) ou gratuit avec cadeaux : le créateur choisit le prix au départ.
+  let ticketPrice = null;
+  if (req.body && req.body.ticketPrice !== undefined && req.body.ticketPrice !== null && req.body.ticketPrice !== '') {
+    ticketPrice = Math.round(Number(req.body.ticketPrice) * 100) / 100;
+    if (!(ticketPrice >= SALE_PRICE_MIN && ticketPrice <= SALE_PRICE_MAX)) {
+      return res.status(400).json({ error: `Le prix du billet doit être entre ${SALE_PRICE_MIN} $ et ${SALE_PRICE_MAX} $.` });
+    }
+  }
   const session = await db.query(
-    'INSERT INTO live_sessions (creator_id, live_type, title) VALUES ($1, $2, $3) RETURNING id',
-    [req.creatorId, liveType, liveType === 'podcast' ? liveTitle : null]
+    'INSERT INTO live_sessions (creator_id, live_type, title, ticket_price) VALUES ($1, $2, $3, $4) RETURNING id',
+    [req.creatorId, liveType, liveType === 'podcast' ? liveTitle : null, ticketPrice]
   );
   // Les abonnés sont prévenus que le live commence.
   const host = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);

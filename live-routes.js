@@ -60,7 +60,8 @@ function register({ app, db, requireAuth, optionalViewerId, createDownloadUrl, i
     const viewerId = optionalViewerId(req);
     const lives = await db.all(
       `SELECT l.id, l.started_at, l.live_type, l.title, cr.id AS creator_id, cr.name AS creator_name, cr.country_code, cr.phone, cr.photo_url,
-              ${watching} AS viewers
+              ${watching} AS viewers, l.ticket_price::float AS ticket_price,
+              ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM live_tickets t WHERE t.live_id = l.id AND t.viewer_id = $1::uuid)) AS has_ticket
        FROM live_sessions l JOIN creators cr ON cr.id = l.creator_id
        WHERE l.status = 'en_cours' AND cr.account_status = 'actif' AND l.started_at > now() - interval '12 hours'
          AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = cr.id AND b.blocked_id = $1) OR (b.blocker_id = $1 AND b.blocked_id = cr.id))
@@ -75,7 +76,8 @@ function register({ app, db, requireAuth, optionalViewerId, createDownloadUrl, i
 
   app.get('/api/live/:id', checkId, async (req, res) => {
     const live = await db.query(
-      `SELECT l.id, l.status, l.started_at, l.live_type, l.title, l.creator_id, cr.name AS creator_name, cr.country_code, cr.phone, ${watching} AS viewers
+      `SELECT l.id, l.status, l.started_at, l.live_type, l.title, l.creator_id, cr.name AS creator_name, cr.country_code, cr.phone, ${watching} AS viewers,
+              l.ticket_price::float AS ticket_price
        FROM live_sessions l JOIN creators cr ON cr.id = l.creator_id WHERE l.id = $1`, [req.params.id]);
     if (!live) return res.status(404).json({ error: 'Live introuvable.' });
     live.monetized = isMonetizedCreator(live.country_code, live.phone);
@@ -89,6 +91,13 @@ function register({ app, db, requireAuth, optionalViewerId, createDownloadUrl, i
     if (!live) return res.status(404).json({ error: 'Ce live est terminé.' });
     if (live.creator_id === req.creatorId) return res.status(400).json({ error: 'Tu es le créateur de ce live.' });
     if (await isBlockedBetween(req.creatorId, live.creator_id)) return res.status(403).json({ error: 'Tu ne peux pas regarder ce live.' });
+    // Live payant : il faut un billet (acheté une fois, valable pour tout le live, même après une coupure).
+    const price = await db.query('SELECT ticket_price::float AS p FROM live_sessions WHERE id = $1', [live.id]);
+    if (price && Number(price.p) > 0
+      && !(await db.query('SELECT 1 FROM live_tickets WHERE live_id = $1 AND viewer_id = $2', [live.id, req.creatorId]))) {
+      return res.status(402).json({ code: 'billet_requis', price: Number(price.p), creatorName: live.creator_name,
+        error: `Ce live est payant : achète ton billet (${Number(price.p)} $) pour entrer.` });
+    }
     const count = await db.query(
       `SELECT COUNT(*)::int AS n FROM live_viewers WHERE live_id = $1 AND left_at IS NULL
          AND last_seen > now() - interval '30 seconds' AND viewer_id <> $2`, [live.id, req.creatorId]);

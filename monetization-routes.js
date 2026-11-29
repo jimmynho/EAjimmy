@@ -212,6 +212,18 @@ const MIGRATIONS = [
   'ALTER TABLE business_ads ADD COLUMN IF NOT EXISTS target_continent TEXT',
   // Publicités d'avant : un pays précis, ou « Partout ».
   "UPDATE business_ads SET target_scope = CASE WHEN country_code = 'ALL' THEN 'partout' ELSE 'pays' END WHERE target_scope IS NULL",
+  // Soutien en argent à une publication (tous les créateurs) et billet d'entrée d'un live payant.
+  'ALTER TABLE payment_requests DROP CONSTRAINT IF EXISTS payment_requests_purpose_check',
+  `ALTER TABLE payment_requests ADD CONSTRAINT payment_requests_purpose_check CHECK (purpose IN
+     ('premium_essai','premium_mois','premium_trimestre','premium_annee','entreprise_essai','entreprise_mois','entreprise_annee','video','achat','cadeau','cadeau_live','don','annonce','depot',
+      'pub_essai','pub_basique','pub_standard','pub_illimite','montage_mois','montage_trimestre','montage_annee','soutien','billet_live'))`,
+  'ALTER TABLE live_sessions ADD COLUMN IF NOT EXISTS ticket_price NUMERIC(12,2)',
+  `CREATE TABLE IF NOT EXISTS live_tickets (
+     live_id UUID NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
+     viewer_id UUID NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
+     payment_id UUID,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+     PRIMARY KEY (live_id, viewer_id))`,
 ];
 // Nom de ville comparable : sans accents, majuscules ni espaces en trop (« Kinshasa », « kinshasa ») .
 const cityNorm = (v) => String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -231,6 +243,7 @@ const PURPOSE_LABELS = {
   premium_essai: 'Essai Premium 1 mois', premium_mois: 'Abonnement premium 1 mois', premium_trimestre: 'Abonnement premium 3 mois', premium_annee: 'Abonnement premium 1 an',
   entreprise_essai: 'Essai Entreprise 1 mois', entreprise_mois: 'Compte Entreprise 1 mois', entreprise_annee: 'Compte Entreprise 1 an',
   video: 'Vidéo payante', achat: 'Achat de contenu', cadeau: 'Cadeau à un créateur', cadeau_live: 'Cadeau pendant un live',
+  soutien: 'Soutien à une publication', billet_live: "Billet d'entrée d'un live",
   don: 'Don à Eaji', annonce: 'Publicité entreprise', depot: 'Dépôt sur le portefeuille',
   pub_essai: AD_SPACE_PLANS.pub_essai.label, pub_basique: AD_SPACE_PLANS.pub_basique.label, pub_standard: AD_SPACE_PLANS.pub_standard.label, pub_illimite: AD_SPACE_PLANS.pub_illimite.label,
   // Les conditions s'affichent au moment du paiement (10 montages par jour, total de la formule).
@@ -374,17 +387,25 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       if (M.BUSINESS_PLANS[purpose].trial && await businessTrialUsed(me.id)) {
         return res.status(409).json({ code: 'essai_deja_utilise', error: "L'essai Entreprise (10 $ le premier mois) est réservé aux comptes qui n'ont jamais eu le compte Entreprise. Choisis la formule 1 mois ou 1 an." });
       }
-    } else if (purpose === 'video' || purpose === 'achat' || purpose === 'cadeau') {
+    } else if (purpose === 'video' || purpose === 'achat' || purpose === 'cadeau' || purpose === 'soutien') {
       if (!targetId) return res.status(400).json({ error: 'Contenu manquant.' });
       const content = await db.query(
         `SELECT c.*, cr.name AS creator_name, cr.country_code AS creator_country, cr.phone AS creator_phone FROM content_items c JOIN creators cr ON cr.id = c.creator_id
          WHERE c.id = $1 AND c.status = 'actif' AND cr.account_status = 'actif'`, [targetId]);
       if (!content) return res.status(404).json({ error: 'Contenu introuvable.' });
       if (content.creator_id === req.creatorId) {
-        return res.status(400).json({ error: purpose === 'cadeau' ? "Tu ne peux pas t'envoyer un cadeau." : 'Ce contenu est déjà à toi.' });
+        return res.status(400).json({ error: purpose === 'cadeau' ? "Tu ne peux pas t'envoyer un cadeau." : purpose === 'soutien' ? 'Tu ne peux pas soutenir ta propre publication.' : 'Ce contenu est déjà à toi.' });
       }
       content.creator_monetized = isMonetizedCreator(content.creator_country, content.creator_phone);
-      if (purpose === 'cadeau') {
+      if (purpose === 'soutien') {
+        // Soutien à une publication : ouvert à tous les créateurs (Premium ou non) dont le pays est monétisé.
+        if (!content.creator_monetized) {
+          return res.status(400).json({ error: "Ce créateur ne peut pas encore recevoir de soutien : la monétisation n'est pas ouverte dans son pays." });
+        }
+        amountUsd = M.round2(req.body.amount);
+        if (!M.isValidGiftAmount(amountUsd)) return res.status(400).json({ error: `Le soutien doit être entre ${M.GIFT_MIN} $ et ${M.GIFT_MAX} $.` });
+        description = `Soutien à ${content.creator_name}`;
+      } else if (purpose === 'cadeau') {
         if (!content.creator_monetized) {
           return res.status(400).json({ error: "Ce créateur ne peut pas encore recevoir de cadeaux : la monétisation n'est pas ouverte dans son pays." });
         }
@@ -413,6 +434,19 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       amountUsd = M.round2(req.body.amount);
       if (!M.isValidGiftAmount(amountUsd)) return res.status(400).json({ error: `Le cadeau doit être entre ${M.GIFT_MIN} $ et ${M.GIFT_MAX} $.` });
       description = `Cadeau en direct à ${live.creator_name}`;
+    } else if (purpose === 'billet_live') {
+      // Billet d'entrée d'un live payant (prix fixé par le créateur au début du live).
+      const live = await db.query(
+        `SELECT l.id, l.creator_id, l.ticket_price, cr.name AS creator_name FROM live_sessions l
+         JOIN creators cr ON cr.id = l.creator_id WHERE l.id = $1 AND l.status = 'en_cours'`, [targetId]);
+      if (!live) return res.status(404).json({ error: 'Ce live est terminé.' });
+      if (live.creator_id === req.creatorId) return res.status(400).json({ error: 'Tu es le créateur de ce live.' });
+      if (!(Number(live.ticket_price) > 0)) return res.status(400).json({ error: 'Ce live est gratuit.' });
+      if (await db.query('SELECT 1 FROM live_tickets WHERE live_id = $1 AND viewer_id = $2', [live.id, req.creatorId])) {
+        return res.status(400).json({ code: 'billet_deja_achete', error: 'Tu as déjà ton billet pour ce live.' });
+      }
+      amountUsd = M.round2(live.ticket_price);
+      description = `Billet : live de ${live.creator_name}`;
     } else if (purpose === 'don') {
       amountUsd = M.round2(req.body.amount);
       if (!(amountUsd >= M.DONATION_MIN) || amountUsd > 10000) return res.status(400).json({ error: `Le don minimum est de ${M.DONATION_MIN} $.` });
@@ -441,7 +475,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
     }
     // Payé depuis une republication (publication partagée par un autre compte) : l'argent revient à Eaji.
     let viaRepost = null;
-    if (req.body.repostId && ['video', 'achat', 'cadeau'].includes(purpose) && UUID_RE.test(String(req.body.repostId))) {
+    if (req.body.repostId && ['video', 'achat', 'cadeau', 'soutien'].includes(purpose) && UUID_RE.test(String(req.body.repostId))) {
       const rp = await db.query('SELECT id FROM content_reposts WHERE id = $1 AND content_id = $2', [req.body.repostId, targetId]).catch(() => null);
       viaRepost = rp ? rp.id : null;
     }
@@ -637,14 +671,16 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
          VALUES ($1, $2, $3::timestamptz, $3::timestamptz + $4::interval, $5)`,
         [p.payer_id, p.purpose, new Date(from).toISOString(), span, p.id]);
       await ledger('eaji', null, 'entreprise', amount);
-    } else if (p.purpose === 'video' || p.purpose === 'achat' || p.purpose === 'cadeau') {
+    } else if (p.purpose === 'video' || p.purpose === 'achat' || p.purpose === 'cadeau' || p.purpose === 'soutien') {
       const content = await db.query('SELECT creator_id, ai_generated FROM content_items WHERE id = $1', [p.target_id]);
+      // Le soutien suit exactement les règles du cadeau (même partage) ; seul son nom change.
+      const isGiftLike = p.purpose === 'cadeau' || p.purpose === 'soutien';
       const split = M.splitForCreator(amount);
       // Payé depuis une republication : l'achat est débloqué, mais tout l'argent va à Eaji
       // (seule la publication originale rapporte à son auteur).
       if (p.via_repost_id) {
-        const source = { video: 'video', achat: 'vente', cadeau: 'cadeau' }[p.purpose] + '_republication';
-        if (p.purpose !== 'cadeau') {
+        const source = { video: 'video', achat: 'vente', cadeau: 'cadeau', soutien: 'soutien' }[p.purpose] + '_republication';
+        if (!isGiftLike) {
           await db.query('INSERT INTO content_access (content_id, creator_id, payment_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [p.target_id, p.payer_id, p.id]);
         }
         await ledger('eaji', null, source, amount);
@@ -653,8 +689,8 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       // Contenu créé par intelligence artificielle : jamais rémunéré, tout l'argent va à Eaji
       // (pour favoriser les contenus originaux et couvrir les frais).
       if (content && content.ai_generated) {
-        const source = { video: 'video', achat: 'vente', cadeau: 'cadeau' }[p.purpose] + '_ia';
-        if (p.purpose !== 'cadeau') {
+        const source = { video: 'video', achat: 'vente', cadeau: 'cadeau', soutien: 'soutien' }[p.purpose] + '_ia';
+        if (!isGiftLike) {
           await db.query('INSERT INTO content_access (content_id, creator_id, payment_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [p.target_id, p.payer_id, p.id]);
         }
         await ledger('eaji', null, source, amount);
@@ -665,7 +701,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       // Part du créateur selon l'ancienneté et l'originalité du contenu (règle interne : cycles-routes.js).
       const share = cycles && content ? await cycles.creatorShareFor(p.target_id) : { rate: 0.6, tag: '' };
       const creatorPart = M.round2(amount * share.rate), eajiPart = M.round2(amount - creatorPart);
-      if (p.purpose === 'cadeau') {
+      if (isGiftLike) {
         const recipient = await db.query('SELECT gift_currency FROM creators WHERE id = $1', [content.creator_id]);
         const local = toLocal(creatorPart, recipient ? recipient.gift_currency : 'USD');
         await db.query(
@@ -676,10 +712,10 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
           'INSERT INTO content_access (content_id, creator_id, payment_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
           [p.target_id, p.payer_id, p.id]);
       }
-      const source = { video: 'video', achat: 'vente', cadeau: 'cadeau' }[p.purpose];
+      const source = { video: 'video', achat: 'vente', cadeau: 'cadeau', soutien: 'soutien' }[p.purpose];
       // Monétisation réservée au Premium : la vidéo d'un créateur au compte gratuit reste payante pour
       // le spectateur, mais Eaji garde tout tant que le créateur n'est pas Premium.
-      if (p.purpose !== 'cadeau' && content && !(await premiumUntil(content.creator_id))) {
+      if (!isGiftLike && content && !(await premiumUntil(content.creator_id))) {
         const who = await db.query('SELECT name FROM creators WHERE id = $1', [p.payer_id]);
         const what = p.purpose === 'video' ? 'a payé pour regarder ta vidéo' : 'a acheté ton contenu';
         await notify(content.creator_id, 'vente', `💡 ${who ? who.name : 'Quelqu\'un'} ${what}. Passe au Premium pour être payé sur tes contenus (tu aurais reçu ${split.creator} $ ici).`, 's-paiements');
@@ -688,8 +724,9 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       }
       if (content && creatorPart > 0) {
         const who = await db.query('SELECT name FROM creators WHERE id = $1', [p.payer_id]);
-        const what = { video: 'a payé pour regarder ta vidéo', achat: 'a acheté ton contenu', cadeau: `t'a envoyé un cadeau de ${amount} $` }[p.purpose];
-        await notify(content.creator_id, p.purpose === 'cadeau' ? 'cadeau' : 'vente', `🎁 ${who ? who.name : 'Quelqu\'un'} ${what} (+${creatorPart} $ pour toi).`, 's-paiements');
+        const what = { video: 'a payé pour regarder ta vidéo', achat: 'a acheté ton contenu', cadeau: `t'a envoyé un cadeau de ${amount} $`,
+          soutien: `a soutenu ta publication avec ${amount} $` }[p.purpose];
+        await notify(content.creator_id, isGiftLike ? 'cadeau' : 'vente', `${p.purpose === 'soutien' ? '💛' : '🎁'} ${who ? who.name : 'Quelqu\'un'} ${what} (+${creatorPart} $ pour toi).`, 's-paiements');
       }
       await ledger('eaji', null, source + share.tag, eajiPart);
       await ledger('createur', content ? content.creator_id : null, source, creatorPart);
@@ -708,6 +745,17 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
         "INSERT INTO live_events (live_id, author_id, kind, text, amount_usd) VALUES ($1, $2, 'cadeau', $3, $4)",
         [p.target_id, p.payer_id, `${payer ? payer.name : 'Quelqu\'un'} a envoyé un cadeau de ${amount} $ 🎁`, amount]);
       await notify(live.creator_id, 'cadeau', `🎁 ${payer ? payer.name : 'Quelqu\'un'} t'a envoyé un cadeau de ${amount} $ pendant ton live (+${split.creator} $ pour toi).`, 's-paiements');
+    } else if (p.purpose === 'billet_live') {
+      // Billet d'un live payant : le spectateur peut entrer ; même partage que les cadeaux en live.
+      const live = await db.query('SELECT creator_id FROM live_sessions WHERE id = $1', [p.target_id]);
+      await db.query('INSERT INTO live_tickets (live_id, viewer_id, payment_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [p.target_id, p.payer_id, p.id]);
+      const split = M.splitForCreator(amount);
+      await ledger('eaji', null, 'billet_live', split.eaji);
+      await ledger('createur', live ? live.creator_id : null, 'billet_live', split.creator);
+      if (live) {
+        const payer = await db.query('SELECT name FROM creators WHERE id = $1', [p.payer_id]);
+        await notify(live.creator_id, 'vente', `🎟️ ${payer ? payer.name : 'Quelqu\'un'} a acheté un billet pour ton live (+${split.creator} $ pour toi).`, 's-paiements');
+      }
     } else if (p.purpose === 'don') {
       await ledger('eaji', null, 'don', amount);
     } else if (p.purpose === 'annonce') {
