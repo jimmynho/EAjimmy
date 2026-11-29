@@ -3235,6 +3235,11 @@ app.post('/api/admin/security/confirm-block', async (req, res) => {
 
 // Gestionnaire d'erreurs final (doit rester après toutes les routes).
 app.use((err, req, res, next) => {
+  // Adresse mal formée (robots qui testent des adresses comme « /%c0 ») : simple refus, pas une panne du serveur.
+  if (err && (err instanceof URIError || /Failed to decode param/i.test(String(err.message || '')))) {
+    if (res.headersSent) return next(err);
+    return res.status(400).json({ error: 'Adresse invalide.' });
+  }
   console.error('[Eaji] Erreur sur', req.method, req.path, '→', err.message);
   if (res.headersSent) return next(err);
   if (err && err.code === '22P02') {
