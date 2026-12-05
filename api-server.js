@@ -26,6 +26,7 @@ const { deleteCreatorAccount } = require('./account-deletion');
 const moneyRoutes = require('./monetization-routes');
 const liveRoutes = require('./live-routes');
 const supportRoutes = require('./support-routes');
+const downloadRoutes = require('./download-routes'); // téléchargements marqués « Eaji » + nom de l'auteur
 const securityRoutes = require('./security-routes');
 const extrasRoutes = require('./extras-routes');
 const chatRoutes = require('./chat-routes');
@@ -324,6 +325,30 @@ async function runStartupMigrations() {
     // Réponses aux commentaires (un seul niveau) et « J'aime » sur chaque commentaire.
     'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS parent_id UUID REFERENCES content_comments(id) ON DELETE CASCADE',
     'CREATE INDEX IF NOT EXISTS content_comments_parent_idx ON content_comments (parent_id)',
+    // Téléchargements : fichier marqué « Eaji » + nom de l'auteur, gardé pour les téléchargements suivants.
+    ...downloadRoutes.MIGRATIONS,
+    // Annonces de l'administration : un message de « l'équipe Eaji » dans Messages (et une carte en haut du fil),
+    // plus dans la cloche des notifications. Les annonces des 30 derniers jours arrivent aussi dans Messages.
+    'ALTER TABLE support_messages ADD COLUMN IF NOT EXISTS broadcast_id UUID',
+    "DELETE FROM notifications WHERE kind = 'annonce'",
+    `INSERT INTO support_threads (creator_id, category, started_by, user_read_at)
+     SELECT c.id, 'annonce', 'equipe', 'epoch' FROM creators c
+     WHERE c.account_status = 'actif'
+       AND NOT EXISTS (SELECT 1 FROM support_threads t WHERE t.creator_id = c.id AND t.category = 'annonce')
+       AND EXISTS (SELECT 1 FROM admin_broadcasts b WHERE b.created_at > now() - interval '30 days'
+                   AND (b.country_code IS NULL OR b.country_code = c.country_code)
+                   AND (b.city IS NULL OR lower(trim(c.city)) = lower(b.city)))`,
+    `INSERT INTO support_messages (thread_id, author, admin_id, text, created_at, broadcast_id)
+     SELECT t.id, 'equipe', b.admin_id, b.title || E'\n\n' || b.text, b.created_at, b.id
+     FROM admin_broadcasts b
+     JOIN creators c ON c.account_status = 'actif' AND (b.country_code IS NULL OR b.country_code = c.country_code)
+                    AND (b.city IS NULL OR lower(trim(c.city)) = lower(b.city))
+     JOIN support_threads t ON t.creator_id = c.id AND t.category = 'annonce'
+     WHERE b.created_at > now() - interval '30 days'
+       AND NOT EXISTS (SELECT 1 FROM support_messages m WHERE m.thread_id = t.id AND m.broadcast_id = b.id)
+     ORDER BY b.created_at`,
+    `UPDATE support_threads t SET updated_at = GREATEST(t.updated_at, (SELECT MAX(m.created_at) FROM support_messages m WHERE m.thread_id = t.id))
+     WHERE t.category = 'annonce'`,
     `CREATE TABLE IF NOT EXISTS comment_likes (
       comment_id UUID NOT NULL REFERENCES content_comments(id) ON DELETE CASCADE,
       creator_id UUID NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
@@ -2193,6 +2218,7 @@ accessRoutes.register({ app, db, bcrypt, requireAuth, rateLimit, findAccount: ex
   sendSms: SMS_PROVIDER_CONNECTED ? sendSmsReal : null, notifyAdmins,
   whatsapp, normalizePhone: extrasRoutes.normalizePhone, getFirebase: () => firebase });
 const thumbs = videoThumbs.register({ db, createDownloadUrl, uploadThroughServer, buildStorageKey });
+downloadRoutes.register({ app, db, feedItems, optionalViewerId, createDownloadUrl, uploadThroughServer, buildStorageKey, rateLimit });
 setTimeout(() => thumbs.available(), 3000); // vérifie ffmpeg une fois, peu après le démarrage
 app.get('/api/apercu/status', (req, res) => res.json({ ffmpeg: thumbs.available() }));
 publicPages.register({ app, db, createDownloadUrl, rateLimit, accessMap: (v, items) => money.accessMap(v, items), thumbs });
@@ -2640,9 +2666,11 @@ app.get('/api/messages-unread', requireAuth, async (req, res) => {
      WHERE gm.id > COALESCE(m.last_read_id, 0) AND gm.sender_id IS DISTINCT FROM $1`, [req.creatorId]);
   const missed = await db.query(`SELECT COUNT(*)::int AS n FROM calls c WHERE ${MISSED_SQL}`, [req.creatorId]);
   const sup = await db.query(
-    `SELECT COUNT(*)::int AS n FROM support_messages m JOIN support_threads t ON t.id = m.thread_id
-     WHERE t.creator_id = $1 AND m.author = 'equipe' AND m.created_at > t.user_read_at`, [req.creatorId]).catch(() => ({ n: 0 }));
-  res.json({ total: dm.n + gr.n, direct: dm.n, groups: gr.n, missedCalls: missed.n, support: sup.n });
+    `SELECT COUNT(*) FILTER (WHERE t.category <> 'annonce')::int AS n, COUNT(*) FILTER (WHERE t.category = 'annonce')::int AS a
+     FROM support_messages m JOIN support_threads t ON t.id = m.thread_id
+     WHERE t.creator_id = $1 AND m.author = 'equipe' AND m.created_at > t.user_read_at`, [req.creatorId]).catch(() => ({ n: 0, a: 0 }));
+  // announce : messages de « l'équipe Eaji » (annonces) pas encore lus, comptés dans le badge de Messages.
+  res.json({ total: dm.n + gr.n, direct: dm.n, groups: gr.n, missedCalls: missed.n, support: sup.n, announce: sup.a || 0 });
 });
 
 app.get('/api/messages/:withCreatorId', requireAuth, async (req, res) => {
@@ -3021,17 +3049,40 @@ app.post('/api/admin/broadcast', requireAdminPermission('envoyer_annonces'), asy
   const text = String(req.body.text || '').trim().slice(0, 500);
   if (text.length < 3) return res.status(400).json({ error: 'Écris le message.' });
   const rows = await db.all(`SELECT id FROM creators WHERE ${a.where}`, [a.country, a.city]);
-  // La cloche de chacun, en une seule fois.
-  await db.query(
-    `INSERT INTO notifications (creator_id, kind, text, link)
-     SELECT id, 'annonce', $3, NULL FROM creators WHERE ${a.where}`, [a.country, a.city, `${title} — ${text}`.slice(0, 300)]);
   const b = await db.query(
     `INSERT INTO admin_broadcasts (admin_id, scope, country_code, city, title, text, recipients) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
     [req.adminId, a.scope, a.country, a.city, title, text, rows.length]);
-  // Le téléphone de chacun (en arrière-plan, sans faire attendre l'administrateur).
-  (async () => { for (const r of rows) await push.sendTo(r.id, { kind: 'annonce', title, body: text, link: 's-decouvrir', tag: `annonce:${b.id}` }); })() // gardée 24 h si le téléphone est éteint
+  // Un message de « l'équipe Eaji » dans Messages de chacun (une conversation « Annonces » par compte), en une seule fois.
+  await db.query(
+    `INSERT INTO support_threads (creator_id, category, started_by, user_read_at)
+     SELECT c.id, 'annonce', 'equipe', 'epoch' FROM creators c
+     WHERE ${a.where.replace(/account_status|country_code|city/g, 'c.$&')}
+       AND NOT EXISTS (SELECT 1 FROM support_threads t WHERE t.creator_id = c.id AND t.category = 'annonce')`, [a.country, a.city]);
+  const threads = await db.all(
+    `INSERT INTO support_messages (thread_id, author, admin_id, text, broadcast_id)
+     SELECT t.id, 'equipe', $3, $4, $5 FROM support_threads t JOIN creators c ON c.id = t.creator_id
+     WHERE t.category = 'annonce' AND ${a.where.replace(/account_status|country_code|city/g, 'c.$&')}
+     RETURNING thread_id`, [a.country, a.city, req.adminId, `${title}\n\n${text}`, b.id]);
+  await db.query(`UPDATE support_threads SET updated_at = now(), status = 'ouvert' WHERE id = ANY($1::uuid[])`, [threads.map((t) => t.thread_id)]);
+  const threadOf = new Map((await db.all(
+    `SELECT t.id, t.creator_id FROM support_threads t WHERE t.id = ANY($1::uuid[])`, [threads.map((t) => t.thread_id)])).map((t) => [t.creator_id, t.id]));
+  // Le téléphone de chacun (en arrière-plan, sans faire attendre l'administrateur) : le toucher ouvre le message.
+  (async () => { for (const r of rows) await push.sendTo(r.id, { kind: 'annonce', title, body: text, link: threadOf.has(r.id) ? `support:${threadOf.get(r.id)}` : 's-decouvrir', tag: `annonce:${b.id}` }); })() // gardée 24 h si le téléphone est éteint
     .catch((e) => console.error('[Eaji] Envoi groupé interrompu :', e.message));
   res.status(201).json({ sent: true, recipients: rows.length });
+});
+
+// Dernière annonce (30 jours) pour la carte « 📢 Annonce Eaji » en haut de Découvrir et de l'Accueil.
+app.get('/api/announcements/current', async (req, res) => {
+  const v = optionalViewerId(req);
+  const me = /^[0-9a-f-]{36}$/i.test(String(v || '')) ? await db.query('SELECT country_code, city FROM creators WHERE id = $1', [v]).catch(() => null) : null;
+  const a = await db.query(
+    `SELECT id, title, text, created_at FROM admin_broadcasts
+     WHERE created_at > now() - interval '30 days'
+       AND (country_code IS NULL OR country_code = $1::text)
+       AND (city IS NULL OR lower(city) = lower(trim($2::text)))
+     ORDER BY created_at DESC LIMIT 1`, [me ? me.country_code : null, me ? me.city : null]);
+  res.json({ announcement: a || null });
 });
 
 app.get('/api/admin/broadcasts', requireAdminPermission('envoyer_annonces'), async (req, res) => {

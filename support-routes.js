@@ -29,6 +29,9 @@ const MIGRATIONS = [
   'CREATE INDEX IF NOT EXISTS support_messages_thread ON support_messages (thread_id, id)',
 ];
 
+// Conversation « Annonces » : les messages envoyés par l'administration à tous les comptes.
+const labelOf = (c) => CATEGORIES[c] || (c === 'annonce' ? "📢 Annonces de l'équipe Eaji" : c);
+
 function register({ app, db, requireAuth, requireAdminPermission, notify = async () => {}, notifyAdmins = async () => {}, agentReply = null }) {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const canAnswer = requireAdminPermission('repondre_signalements');
@@ -68,7 +71,7 @@ function register({ app, db, requireAuth, requireAdminPermission, notify = async
     const threads = await db.all(
       `SELECT t.id, t.category, t.status, t.started_by, t.updated_at, ${lastText} AS last_text, ${unreadForUser} AS unread
        FROM support_threads t WHERE t.creator_id = $1 ORDER BY t.updated_at DESC LIMIT 50`, [req.creatorId]);
-    threads.forEach((t) => { t.categoryLabel = CATEGORIES[t.category] || t.category; });
+    threads.forEach((t) => { t.categoryLabel = labelOf(t.category); });
     res.json({ threads, categories: CATEGORIES, unread: threads.reduce((s, t) => s + t.unread, 0) });
   });
 
@@ -82,7 +85,7 @@ function register({ app, db, requireAuth, requireAdminPermission, notify = async
     const t = await ownThread(req, res); if (!t) return;
     const messages = await db.all('SELECT id, author, text, created_at, by_agent FROM support_messages WHERE thread_id = $1 ORDER BY id', [t.id]);
     await db.query('UPDATE support_threads SET user_read_at = now() WHERE id = $1', [t.id]);
-    res.json({ thread: { id: t.id, category: t.category, categoryLabel: CATEGORIES[t.category] || t.category, status: t.status }, messages });
+    res.json({ thread: { id: t.id, category: t.category, categoryLabel: labelOf(t.category), status: t.status }, messages });
   });
   app.post('/api/support/:id/messages', requireAuth, async (req, res) => {
     const t = await ownThread(req, res); if (!t) return;
@@ -91,7 +94,7 @@ function register({ app, db, requireAuth, requireAdminPermission, notify = async
     if (await tooMany(req.creatorId)) return res.status(429).json({ error: 'Trop de messages envoyés. Réessaie dans une heure.' });
     await db.query("INSERT INTO support_messages (thread_id, author, text) VALUES ($1, 'utilisateur', $2)", [t.id, text]);
     await db.query("UPDATE support_threads SET status = 'ouvert', updated_at = now(), user_read_at = now() WHERE id = $1", [t.id]);
-    alertTeam(req.creatorId, CATEGORIES[t.category] || t.category, text);
+    alertTeam(req.creatorId, labelOf(t.category), text);
     if (agentReply) agentReply(t.id, req.creatorId).catch(() => {});
     res.status(201).json({ sent: true });
   });
@@ -103,8 +106,11 @@ function register({ app, db, requireAuth, requireAdminPermission, notify = async
       `SELECT t.id, t.category, t.status, t.started_by, t.updated_at, t.creator_id, cr.name AS creator_name, cr.phone AS creator_phone,
               cr.email AS creator_email, cr.country_code, cr.city, ${lastText} AS last_text, ${unreadForAdmin} AS unread
        FROM support_threads t JOIN creators cr ON cr.id = t.creator_id
-       WHERE ($1::text IS NULL OR t.status = $1) ORDER BY ${unreadForAdmin} > 0 DESC, t.updated_at DESC LIMIT 200`, [status]);
-    threads.forEach((t) => { t.categoryLabel = CATEGORIES[t.category] || t.category; });
+       WHERE ($1::text IS NULL OR t.status = $1)
+         -- Conversations « Annonces » : seulement quand l'utilisateur y a répondu (sinon des milliers de lignes).
+         AND (t.category <> 'annonce' OR EXISTS (SELECT 1 FROM support_messages um WHERE um.thread_id = t.id AND um.author = 'utilisateur'))
+       ORDER BY ${unreadForAdmin} > 0 DESC, t.updated_at DESC LIMIT 200`, [status]);
+    threads.forEach((t) => { t.categoryLabel = labelOf(t.category); });
     res.json({ threads, unread: threads.filter((t) => t.unread > 0).length });
   });
   app.get('/api/admin/support-count', canAnswer, async (req, res) => {
@@ -121,7 +127,7 @@ function register({ app, db, requireAuth, requireAdminPermission, notify = async
       `SELECT m.id, m.author, m.text, m.created_at, m.by_agent, a.name AS admin_name FROM support_messages m
        LEFT JOIN admins a ON a.id = m.admin_id WHERE m.thread_id = $1 ORDER BY m.id`, [t.id]);
     await db.query('UPDATE support_threads SET admin_read_at = now() WHERE id = $1', [t.id]);
-    t.categoryLabel = CATEGORIES[t.category] || t.category;
+    t.categoryLabel = labelOf(t.category);
     res.json({ thread: t, messages });
   });
   async function teamWrites(threadId, creatorId, adminId, text) {
