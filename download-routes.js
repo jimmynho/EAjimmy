@@ -23,6 +23,15 @@ const MARK_VERSION = 1; // à augmenter si l'apparence de la marque change (les 
 const MIGRATIONS = [
   'ALTER TABLE content_items ADD COLUMN IF NOT EXISTS dl_key TEXT',
   'ALTER TABLE content_items ADD COLUMN IF NOT EXISTS dl_mark TEXT',
+  // Téléchargements SANS la marque achetés (0,50 $ chacun) : un achat = un téléchargement.
+  `CREATE TABLE IF NOT EXISTS download_passes (
+     id BIGSERIAL PRIMARY KEY,
+     payment_id UUID UNIQUE,
+     content_id UUID NOT NULL REFERENCES content_items(id) ON DELETE CASCADE,
+     payer_id UUID NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+     used_at TIMESTAMPTZ)`,
+  'CREATE INDEX IF NOT EXISTS download_passes_payer ON download_passes (payer_id, content_id)',
 ];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -169,6 +178,20 @@ function register({ app, db, feedItems, optionalViewerId, createDownloadUrl, upl
                 c.dl_key, c.dl_mark, cr.name AS creator_name
          FROM content_items c JOIN creators cr ON cr.id = c.creator_id WHERE c.id = $1`, [req.params.id]);
       if (!row || !row.storage_url) return res.status(404).json({ error: 'Cette publication n\'a pas de fichier à télécharger.' });
+      // Téléchargement SANS la marque : il faut un achat (0,50 $) pas encore utilisé. Le même achat sert encore
+      // 30 minutes (si le téléchargement a été coupé), puis il faut payer à nouveau.
+      if (req.query.original === '1') {
+        if (!viewerId) return res.status(401).json({ error: 'Connecte-toi pour télécharger sans la marque.' });
+        const pass = await db.query(
+          `UPDATE download_passes SET used_at = COALESCE(used_at, now()) WHERE id = (
+             SELECT id FROM download_passes WHERE payer_id = $1 AND content_id = $2
+               AND (used_at IS NULL OR used_at > now() - interval '30 minutes')
+             ORDER BY used_at NULLS LAST, created_at LIMIT 1) RETURNING id`, [viewerId, row.id]);
+        if (!pass) return res.status(402).json({ code: 'paiement_requis', error: 'Téléchargement sans la marque : paiement demandé.' });
+        const ext = extOf(row.storage_url);
+        const name = safeName(row.title || 'publication').slice(0, 100) + (ext ? `.${ext}` : '');
+        return res.json({ url: await createDownloadUrl(row.storage_url, name), name, marked: false, original: true });
+      }
       const marked = VIDEO_KINDS.includes(row.content_type) || AUDIO_KINDS.includes(row.content_type) || row.content_type === 'photo';
       const baseName = safeName(`Eaji - ${row.creator_name} - ${row.title || 'publication'}`).slice(0, 120);
       const tag = `${MARK_VERSION}|${row.creator_name}`;

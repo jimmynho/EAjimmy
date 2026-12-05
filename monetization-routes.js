@@ -216,7 +216,7 @@ const MIGRATIONS = [
   'ALTER TABLE payment_requests DROP CONSTRAINT IF EXISTS payment_requests_purpose_check',
   `ALTER TABLE payment_requests ADD CONSTRAINT payment_requests_purpose_check CHECK (purpose IN
      ('premium_essai','premium_mois','premium_trimestre','premium_annee','entreprise_essai','entreprise_mois','entreprise_annee','video','achat','cadeau','cadeau_live','don','annonce','depot',
-      'pub_essai','pub_basique','pub_standard','pub_illimite','montage_mois','montage_trimestre','montage_annee','soutien','billet_live'))`,
+      'pub_essai','pub_basique','pub_standard','pub_illimite','montage_mois','montage_trimestre','montage_annee','soutien','billet_live','sans_marque'))`,
   'ALTER TABLE live_sessions ADD COLUMN IF NOT EXISTS ticket_price NUMERIC(12,2)',
   `CREATE TABLE IF NOT EXISTS live_tickets (
      live_id UUID NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
@@ -244,6 +244,7 @@ const PURPOSE_LABELS = {
   entreprise_essai: 'Essai Entreprise 1 mois', entreprise_mois: 'Compte Entreprise 1 mois', entreprise_annee: 'Compte Entreprise 1 an',
   video: 'Vidéo payante', achat: 'Achat de contenu', cadeau: 'Cadeau à un créateur', cadeau_live: 'Cadeau pendant un live',
   soutien: 'Soutien à une publication', billet_live: "Billet d'entrée d'un live",
+  sans_marque: 'Téléchargement sans la marque Eaji',
   don: 'Don à Eaji', annonce: 'Publicité entreprise', depot: 'Dépôt sur le portefeuille',
   pub_essai: AD_SPACE_PLANS.pub_essai.label, pub_basique: AD_SPACE_PLANS.pub_basique.label, pub_standard: AD_SPACE_PLANS.pub_standard.label, pub_illimite: AD_SPACE_PLANS.pub_illimite.label,
   // Les conditions s'affichent au moment du paiement (10 montages par jour, total de la formule).
@@ -434,6 +435,17 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       amountUsd = M.round2(req.body.amount);
       if (!M.isValidGiftAmount(amountUsd)) return res.status(400).json({ error: `Le cadeau doit être entre ${M.GIFT_MIN} $ et ${M.GIFT_MAX} $.` });
       description = `Cadeau en direct à ${live.creator_name}`;
+    } else if (purpose === 'sans_marque') {
+      // Télécharger une publication sans « Eaji + nom de l'auteur » : 0,50 $ par téléchargement, tout pour Eaji
+      // (aussi pour les comptes Premium). Seulement pour ce qui se télécharge déjà : contenu gratuit, ou le sien.
+      if (!UUID_RE.test(String(targetId || ''))) return res.status(400).json({ error: 'Publication introuvable.' });
+      const c = await db.query(
+        `SELECT c.id, c.title, c.creator_id, c.content_type, c.duration_seconds, c.sale_price, c.storage_url FROM content_items c
+         JOIN creators cr ON cr.id = c.creator_id WHERE c.id = $1 AND c.status = 'actif' AND cr.account_status = 'actif'`, [targetId]);
+      if (!c || !c.storage_url) return res.status(404).json({ error: 'Publication introuvable.' });
+      if (c.creator_id !== req.creatorId && M.accessPriceFor(c) > 0) return res.status(403).json({ error: 'Seuls les contenus gratuits peuvent être téléchargés.' });
+      amountUsd = M.NO_MARK_DOWNLOAD_PRICE;
+      description = `Téléchargement sans marque : « ${String(c.title || 'publication').slice(0, 60)} »`;
     } else if (purpose === 'billet_live') {
       // Billet d'entrée d'un live payant (prix fixé par le créateur au début du live).
       const live = await db.query(
@@ -745,6 +757,10 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
         "INSERT INTO live_events (live_id, author_id, kind, text, amount_usd) VALUES ($1, $2, 'cadeau', $3, $4)",
         [p.target_id, p.payer_id, `${payer ? payer.name : 'Quelqu\'un'} a envoyé un cadeau de ${amount} $ 🎁`, amount]);
       await notify(live.creator_id, 'cadeau', `🎁 ${payer ? payer.name : 'Quelqu\'un'} t'a envoyé un cadeau de ${amount} $ pendant ton live (+${split.creator} $ pour toi).`, 's-paiements');
+    } else if (p.purpose === 'sans_marque') {
+      // Un téléchargement sans la marque, pour cette publication (tout l'argent revient à Eaji).
+      await db.query('INSERT INTO download_passes (payment_id, content_id, payer_id) VALUES ($1, $2, $3) ON CONFLICT (payment_id) DO NOTHING', [p.id, p.target_id, p.payer_id]);
+      await ledger('eaji', null, 'sans_marque', amount);
     } else if (p.purpose === 'billet_live') {
       // Billet d'un live payant : le spectateur peut entrer ; même partage que les cadeaux en live.
       const live = await db.query('SELECT creator_id FROM live_sessions WHERE id = $1', [p.target_id]);

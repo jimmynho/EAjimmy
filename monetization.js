@@ -44,9 +44,11 @@ const BUSINESS_PLANS = {
 };
 const BROADCAST_EVERY_HOURS = 24;
 
-// Vidéos : gratuites jusqu'à 2 minutes, puis payantes selon la durée (prix pour la regarder).
+// Vidéos : gratuites jusqu'à 3 minutes, puis payantes selon la durée (prix pour la regarder).
 const VIDEO_TYPES = ['video_courte', 'video_longue', 'film', 'live'];
-const FREE_VIDEO_SECONDS = 2 * 60;
+const FREE_VIDEO_SECONDS = 3 * 60;
+// Télécharger une publication SANS la marque « Eaji + nom de l'auteur » : prix par téléchargement (tout pour Eaji).
+const NO_MARK_DOWNLOAD_PRICE = 0.5;
 const MAX_VIDEO_SECONDS = 60 * 60;
 const VIDEO_PRICE_STEPS = [
   { upTo: 10 * 60, price: 1 },
@@ -116,11 +118,12 @@ function pricingSummary() {
     businessAdPlans: BUSINESS_AD_PLANS, montagePlans: MONTAGE_PLANS,
     giftAmounts: GIFT_AMOUNTS, giftMin: GIFT_MIN, giftMax: GIFT_MAX, donationMin: DONATION_MIN,
     salePriceMin: SALE_PRICE_MIN, salePriceMax: SALE_PRICE_MAX, withdrawalMin: WITHDRAWAL_MIN,
+    noMarkDownloadPrice: NO_MARK_DOWNLOAD_PRICE,
   };
 }
 
 module.exports = {
-  EAJI_SHARE, CREATOR_SHARE, PREMIUM_PLANS, BUSINESS_PLANS, MONTAGE_PLANS, BROADCAST_EVERY_HOURS, VIDEO_TYPES, FREE_VIDEO_SECONDS, MAX_VIDEO_SECONDS,
+  EAJI_SHARE, CREATOR_SHARE, PREMIUM_PLANS, BUSINESS_PLANS, MONTAGE_PLANS, BROADCAST_EVERY_HOURS, VIDEO_TYPES, FREE_VIDEO_SECONDS, MAX_VIDEO_SECONDS, NO_MARK_DOWNLOAD_PRICE,
   BUSINESS_AD_PLANS, GIFT_AMOUNTS, GIFT_MIN, GIFT_MAX, isValidGiftAmount, DONATION_MIN, SALE_PRICE_MIN, SALE_PRICE_MAX, WITHDRAWAL_MIN,
   videoPriceForDuration, accessPriceFor, splitForCreator, withdrawalFee, depositFee, pricingSummary, round2,
 };

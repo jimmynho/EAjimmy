@@ -32,7 +32,7 @@ const MIGRATIONS = [
 // Conversation « Annonces » : les messages envoyés par l'administration à tous les comptes.
 const labelOf = (c) => CATEGORIES[c] || (c === 'annonce' ? "📢 Annonces de l'équipe Eaji" : c);
 
-function register({ app, db, requireAuth, requireAdminPermission, notify = async () => {}, notifyAdmins = async () => {}, agentReply = null }) {
+function register({ app, db, requireAuth, requireAdminPermission, notify = async () => {}, notifyAdmins = async () => {}, agentReply = null, createDownloadUrl = async () => null }) {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const canAnswer = requireAdminPermission('repondre_signalements');
   const clean = (t) => String(t || '').trim().slice(0, 3000);
@@ -83,7 +83,11 @@ function register({ app, db, requireAuth, requireAdminPermission, notify = async
   }
   app.get('/api/support/:id', requireAuth, async (req, res) => {
     const t = await ownThread(req, res); if (!t) return;
-    const messages = await db.all('SELECT id, author, text, created_at, by_agent FROM support_messages WHERE thread_id = $1 ORDER BY id', [t.id]);
+    const messages = await db.all(
+      `SELECT m.id, m.author, m.text, m.created_at, m.by_agent, b.media_key, b.media_type FROM support_messages m
+       LEFT JOIN admin_broadcasts b ON b.id = m.broadcast_id WHERE m.thread_id = $1 ORDER BY m.id`, [t.id]);
+    // Annonce avec une vidéo ou une image : adresse de lecture (sans téléchargement direct).
+    for (const m of messages) { m.mediaUrl = m.media_key ? await createDownloadUrl(m.media_key).catch(() => null) : null; delete m.media_key; }
     await db.query('UPDATE support_threads SET user_read_at = now() WHERE id = $1', [t.id]);
     res.json({ thread: { id: t.id, category: t.category, categoryLabel: labelOf(t.category), status: t.status }, messages });
   });

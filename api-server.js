@@ -330,6 +330,9 @@ async function runStartupMigrations() {
     // Annonces de l'administration : un message de « l'équipe Eaji » dans Messages (et une carte en haut du fil),
     // plus dans la cloche des notifications. Les annonces des 30 derniers jours arrivent aussi dans Messages.
     'ALTER TABLE support_messages ADD COLUMN IF NOT EXISTS broadcast_id UUID',
+    // Annonce avec une vidéo (ou une image) envoyée par l'administration.
+    'ALTER TABLE admin_broadcasts ADD COLUMN IF NOT EXISTS media_key TEXT',
+    'ALTER TABLE admin_broadcasts ADD COLUMN IF NOT EXISTS media_type TEXT',
     "DELETE FROM notifications WHERE kind = 'annonce'",
     `INSERT INTO support_threads (creator_id, category, started_by, user_read_at)
      SELECT c.id, 'annonce', 'equipe', 'epoch' FROM creators c
@@ -2194,7 +2197,7 @@ const money = moneyRoutes.register({
   app, db, pool, requireAuth, requireAdminPrincipal, optionalViewerId, createDownloadUrl, convertFromUSD, isSupportedCurrency, notify,
   isIdentityVerified: kyc.isVerified, bcrypt, notifyAdmins, cycles, walletOpen: (req) => pin.unlocked(req),
 });
-supportRoutes.register({ app, db, requireAuth, requireAdminPermission, notify, notifyAdmins,
+supportRoutes.register({ app, db, requireAuth, requireAdminPermission, notify, notifyAdmins, createDownloadUrl,
   agentReply: (threadId, creatorId) => (agentRef ? agentRef.replyInThread(threadId, creatorId) : Promise.resolve()) });
 // « Annoncer sur Eaji » : page publique pour les entreprises (chiffres d'audience, essai, contact).
 advertiseRoutes.register({ app, db, requireAdminPrincipal, requireAdminPermission, optionalViewerId, rateLimit, notifyAdmins, M: require('./monetization') });
@@ -3046,12 +3049,15 @@ app.post('/api/admin/broadcast', requireAdminPermission('envoyer_annonces'), asy
   const a = broadcastAudience(req.body);
   if (a.error) return res.status(400).json({ error: a.error });
   const title = String(req.body.title || '').trim().slice(0, 80) || '📢 Message de l\'équipe Eaji';
-  const text = String(req.body.text || '').trim().slice(0, 500);
+  // Vidéo ou image de l'annonce (envoyée avant par /api/admin/broadcast/media).
+  const mediaKey = /^annonces\/[0-9a-f-]{36}\.(mp4|webm|mov|m4v|3gp|jpg|jpeg|png|webp)$/i.test(String(req.body.mediaKey || '')) ? String(req.body.mediaKey) : null;
+  const mediaType = mediaKey ? (/\.(jpg|jpeg|png|webp)$/i.test(mediaKey) ? 'image' : 'video') : null;
+  const text = String(req.body.text || '').trim().slice(0, 500) || (mediaKey ? (mediaType === 'video' ? '🎬 Vidéo de l\'équipe Eaji' : '🖼️ Image de l\'équipe Eaji') : '');
   if (text.length < 3) return res.status(400).json({ error: 'Écris le message.' });
   const rows = await db.all(`SELECT id FROM creators WHERE ${a.where}`, [a.country, a.city]);
   const b = await db.query(
-    `INSERT INTO admin_broadcasts (admin_id, scope, country_code, city, title, text, recipients) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-    [req.adminId, a.scope, a.country, a.city, title, text, rows.length]);
+    `INSERT INTO admin_broadcasts (admin_id, scope, country_code, city, title, text, recipients, media_key, media_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+    [req.adminId, a.scope, a.country, a.city, title, text, rows.length, mediaKey, mediaType]);
   // Un message de « l'équipe Eaji » dans Messages de chacun (une conversation « Annonces » par compte), en une seule fois.
   await db.query(
     `INSERT INTO support_threads (creator_id, category, started_by, user_read_at)
@@ -3072,16 +3078,33 @@ app.post('/api/admin/broadcast', requireAdminPermission('envoyer_annonces'), asy
   res.status(201).json({ sent: true, recipients: rows.length });
 });
 
+// Vidéo (ou image) d'une annonce : envoyée par l'administrateur avant l'annonce, rangée dans le stockage.
+const BROADCAST_MEDIA_MAX = 300 * 1024 * 1024;
+app.post('/api/admin/broadcast/media', requireAdminPermission('envoyer_annonces'), async (req, res) => {
+  if (!STORAGE_CONNECTED) return res.status(503).json({ error: "Le stockage de fichiers n'est pas encore activé sur le serveur." });
+  const type = String(req.headers['content-type'] || '').toLowerCase();
+  const ext = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'video/x-m4v': 'm4v', 'video/3gpp': '3gp',
+    'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }[type.split(';')[0].trim()];
+  if (!ext) return res.status(400).json({ error: 'Vidéo (MP4, WebM, MOV) ou image (JPEG, PNG, WebP) attendue.' });
+  const length = Number(req.headers['content-length']);
+  if (!length) return res.status(400).json({ error: 'Fichier vide.' });
+  if (length > BROADCAST_MEDIA_MAX) return res.status(413).json({ error: 'Fichier trop lourd (300 Mo au maximum).' });
+  const key = `annonces/${crypto.randomUUID()}.${ext}`;
+  await uploadThroughServer(key, type.split(';')[0].trim(), req, length);
+  res.status(201).json({ mediaKey: key });
+});
+
 // Dernière annonce (30 jours) pour la carte « 📢 Annonce Eaji » en haut de Découvrir et de l'Accueil.
 app.get('/api/announcements/current', async (req, res) => {
   const v = optionalViewerId(req);
   const me = /^[0-9a-f-]{36}$/i.test(String(v || '')) ? await db.query('SELECT country_code, city FROM creators WHERE id = $1', [v]).catch(() => null) : null;
   const a = await db.query(
-    `SELECT id, title, text, created_at FROM admin_broadcasts
+    `SELECT id, title, text, created_at, media_key, media_type FROM admin_broadcasts
      WHERE created_at > now() - interval '30 days'
        AND (country_code IS NULL OR country_code = $1::text)
        AND (city IS NULL OR lower(city) = lower(trim($2::text)))
      ORDER BY created_at DESC LIMIT 1`, [me ? me.country_code : null, me ? me.city : null]);
+  if (a) { a.mediaUrl = a.media_key ? await createDownloadUrl(a.media_key).catch(() => null) : null; delete a.media_key; }
   res.json({ announcement: a || null });
 });
 
