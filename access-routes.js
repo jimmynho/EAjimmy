@@ -135,7 +135,7 @@ function create({ db }) {
 }
 
 function register({ app, db, bcrypt, requireAuth, rateLimit, findAccount, trySendEmail, notify, security, sealTemp, getSecret,
-  signSessionToken, sessions, sendSms = null, notifyAdmins = async () => 0, whatsapp = null, normalizePhone = null, getFirebase = () => null }) {
+  empreinte = null, signSessionToken, sessions, sendSms = null, notifyAdmins = async () => 0, whatsapp = null, normalizePhone = null, getFirebase = () => null }) {
   // Journal de sécurité et notification : jamais bloquants.
   const slog = (...a) => { try { Promise.resolve(security && security.log(...a)).catch(() => {}); } catch (e) { /* rien */ } };
   const tell = (...a) => { try { Promise.resolve(notify(...a)).catch(() => {}); } catch (e) { /* rien */ } };
@@ -355,10 +355,11 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, findAccount, trySen
   app.delete('/api/auth/sessions/:id', requireAuth, async (req, res) => {
     if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'Identifiant invalide.' });
     if (req.params.id === req.sessionId) return res.status(400).json({ error: 'C\'est l\'appareil que tu utilises : pour le quitter, appuie sur « Se déconnecter ».' });
-    const r = await db.query('UPDATE user_sessions SET revoked_at = now() WHERE id = $1 AND creator_id = $2 AND revoked_at IS NULL RETURNING id, device',
+    const r = await db.query('UPDATE user_sessions SET revoked_at = now() WHERE id = $1 AND creator_id = $2 AND revoked_at IS NULL RETURNING id, device, device_key',
       [req.params.id, req.creatorId]);
     if (!r) return res.status(404).json({ error: 'Connexion introuvable.' });
     REVOKED.add(r.id);
+    if (empreinte) await empreinte.revokeDevice(req.creatorId, r.id, r.device_key); // téléphone volé : son empreinte n'ouvre plus le compte
     await db.query('DELETE FROM push_subscriptions WHERE session_id = $1', [r.id]).catch(() => {});
     slog('deconnexion_forcee', 'info', { creatorId: req.creatorId, ip: req.ip, detail: `Appareil déconnecté à distance par le propriétaire : ${r.device || ''}` });
     res.json({ removed: true });
@@ -373,6 +374,7 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, findAccount, trySen
     let sid = req.sessionId;
     if (sid) await db.query('UPDATE user_sessions SET session_version = $2 WHERE id = $1', [sid, row.session_version]);
     else sid = await sessions.createSession(req.creatorId, req);
+    if (empreinte) await empreinte.keepOnly(req.creatorId, sid, req.deviceKey, row.session_version); // les empreintes des autres appareils ne marchent plus
     await db.query('DELETE FROM push_subscriptions WHERE creator_id = $1 AND session_id IS DISTINCT FROM $2::uuid', [req.creatorId, sid]).catch(() => {});
     await db.query('UPDATE push_subscriptions SET session_version = $2 WHERE creator_id = $1', [req.creatorId, row.session_version]).catch(() => {});
     slog('deconnexion_forcee', 'info', { creatorId: req.creatorId, ip: req.ip, detail: 'Tous les autres appareils déconnectés par le propriétaire' });

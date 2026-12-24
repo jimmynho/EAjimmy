@@ -435,7 +435,7 @@ function register({ app, db, requireAuth, requireAdminPrincipal, optionalViewerI
       [item.id, reposterId, text ? String(text).slice(0, 500) : null]);
     if (row.created) {
       const me = await db.query('SELECT name FROM creators WHERE id = $1', [reposterId]);
-      await notify(item.creator_id, 'republication', `🔁 ${me ? me.name : 'Quelqu\'un'} a republié ta publication « ${String(item.title || '').slice(0, 60)} ».`, `content:${item.id}`);
+      await notify(item.creator_id, 'republication', `🔁 ${me ? me.name : 'Quelqu\'un'} a republié ta publication « ${String(item.title || '').slice(0, 60)} ».`, `content:${item.id}`, { from: reposterId });
     }
     return { status: row.created ? 201 : 200, repostId: row.id, created: row.created };
   }

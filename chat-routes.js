@@ -79,7 +79,7 @@ const MIGRATIONS = [
   'ALTER TABLE group_messages ADD COLUMN IF NOT EXISTS shared_content_id UUID REFERENCES content_items(id) ON DELETE SET NULL',
 ];
 
-function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, notify, groupsOpen = async () => true }) {
+function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, notify, groupsOpen = async () => true, invited = async () => [] }) {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const checkId = (req, res, next) => (UUID_RE.test(req.params.id) ? next() : res.status(400).json({ error: 'Identifiant invalide.' }));
   const uuids = (list) => [...new Set((Array.isArray(list) ? list : []).map(String).filter((x) => UUID_RE.test(x)))];
@@ -383,8 +383,9 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
          (SELECT id FROM group_call_signals WHERE call_id = $1 AND to_id = $2 AND consumed = FALSE ORDER BY id)
        RETURNING id, from_id, kind, sdp`, [req.params.id, req.creatorId]);
     signals.sort((a, b) => Number(a.id) - Number(b.id));
-    const call = await db.query('SELECT status FROM group_calls WHERE id = $1', [req.params.id]);
-    res.json({ status: call.status, participants, signals });
+    const call = await db.query('SELECT status, group_id FROM group_calls WHERE id = $1', [req.params.id]);
+    // Appel à plusieurs lancé depuis un appel à deux : les personnes qu'on est en train d'appeler sont aussi affichées.
+    res.json({ status: call.status, participants, signals, ...(call.group_id ? {} : { invited: await invited(req.params.id) }) });
   });
 
   app.post('/api/group-calls/:id/signal', requireAuth, checkId, async (req, res) => {

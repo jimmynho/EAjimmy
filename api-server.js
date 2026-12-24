@@ -12,6 +12,8 @@
  */
 
 const express = require('express');
+const { install: installRealIp, blockKey } = require('./real-ip');
+installRealIp(express); // req.ip = vraie adresse du visiteur, jamais celle d'un relais (real-ip.js)
 const cors = require('cors');
 const bcrypt = require('bcrypt');
 const crypto = require('crypto');
@@ -52,6 +54,9 @@ const agentRoutes = require('./agent-routes');
 // Code secret (portefeuille, groupes protégés) et contacts du téléphone (pin-routes.js).
 const pinRoutes = require('./pin-routes');
 const firebaseRoutes = require('./firebase-routes');
+const empreinteRoutes = require('./empreinte-routes'); // empreinte du téléphone : connexion et code secret
+const appelsRoutes = require('./appels-routes'); // appels : reconnexion automatique, ajouter une personne
+const videoLegere = require('./video-legere'); // vidéos légères pour les données mobiles
 const accountClose = require('./account-close-routes');
 const whatsapp = require('./whatsapp');
 const creatorTools = require('./creator-tools-routes');
@@ -59,9 +64,7 @@ const { ZONES, MONETIZED_COUNTRIES, isKnownCountry, zoneOf, isMonetizedCreator, 
 const { SALE_PRICE_MIN, SALE_PRICE_MAX, VIDEO_TYPES, MAX_VIDEO_SECONDS, round2 } = require('./monetization');
 
 const app = express();
-// Railway place un relais devant le serveur : la vraie adresse IP du visiteur est dans X-Forwarded-For.
-// Une seule passerelle devant le serveur (Railway) : l'adresse réelle est celle qu'elle ajoute en dernier.
-// (Avec « true », un pirate pourrait écrire une fausse adresse lui-même et échapper au blocage.)
+// Railway et Render placent des relais devant le serveur : la vraie adresse du visiteur est calculée par real-ip.js.
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 // Seules les pages d'Eaji (eaji.org…) peuvent parler à l'API depuis un navigateur. Avant, n'importe quelle page
@@ -80,10 +83,13 @@ app.use((req, res, next) => {
   if (!origin || ALLOWED_ORIGINS.has(origin) || !req.path.startsWith('/api/') || OPEN_PATHS.test(req.path)) return next();
   res.status(403).json({ error: 'Cette page n\'est pas une page officielle d\'Eaji. Ouvre https://eaji.org.' });
 });
-app.use(cors({ origin: true, maxAge: 600 })); // renvoie l'adresse de la page (déjà vérifiée juste au-dessus)
+app.use(cors({ origin: true, maxAge: 7200 })); // renvoie l'adresse de la page (déjà vérifiée juste au-dessus) ; autorisation gardée 2 h par le téléphone (moins de demandes)
+app.use(require('./compression')); // réponses compressées : moins de mégas
 const jsonSmall = express.json({ limit: '200kb' });
 // Domaines experts d'Eajimmy AI : photos jointes, lues plus loin avec une limite plus grande.
 app.use((req, res, next) => (req.path === '/api/agent/expert' ? next() : jsonSmall(req, res, next)));
+// « Répondre » depuis la notification du téléphone (application Android), sans ouvrir Eaji : devient une demande normale de ce compte.
+app.use((req, res, next) => fcm.nativeReply(req, res, next).catch(next));
 // Liens inconnus bloqués dans tout ce que publient les utilisateurs (anti-virus, anti-arnaque) :
 // seuls les liens d'Eaji passent, et WhatsApp / Telegram pour les comptes Entreprise.
 app.use(engageRoutes.linkGuard({ db: () => db, verifySessionToken }));
@@ -312,6 +318,9 @@ async function runStartupMigrations() {
     ...agentRoutes.MIGRATIONS,
     // Code secret, groupes protégés, contacts du téléphone (pin-routes.js).
     ...pinRoutes.MIGRATIONS,
+    ...empreinteRoutes.MIGRATIONS,
+    ...appelsRoutes.MIGRATIONS,
+    ...videoLegere.MIGRATIONS,
     ...firebaseRoutes.MIGRATIONS,
     ...accountClose.MIGRATIONS,
     // Poste d'un administrateur secondaire (ex. « Service client », « Modérateur »).
@@ -406,22 +415,24 @@ const db = {
 // Chaque notification part aussi sur le téléphone (Web Push), même écran verrouillé.
 const push = pushRoutes.create(db);
 // Les mêmes notifications partent aussi vers l'application Android native (Firebase), si FIREBASE_SERVICE_ACCOUNT est réglé.
-const fcm = fcmRoutes.create({ db, getSecret: () => SESSION_SECRET });
+const fcm = fcmRoutes.create({ db, getSecret: () => SESSION_SECRET, signSessionToken: (...a) => signSessionToken(...a), tooMany: (...a) => tooMany(...a), pinPass: (me, sid) => pin.grant({ creatorId: me, sessionId: sid }).token });
 push.setExtraSender(fcm.sendTo);
 const baseNotify = extrasRoutes.makeNotifier(db, push.sendTo);
 // Ce qui se passe dans « 👥 Groupes » (groupes et conversations avec les contacts du téléphone) reste dans Groupes :
 // les notifications (cloche et téléphone) ne montrent ni le texte, ni le vocal, ni le fichier, ni qui l'a envoyé.
+// Exception choisie par la personne elle-même (Messages → Groupes, groups_notif) : le nom et le message d'un contact sont montrés,
+// pour lui répondre directement depuis la notification.
 async function notify(creatorId, kind, text, link = null, opts = {}) {
   try {
     const l = String(link || '');
     if (kind === 'message' && l.startsWith('dm:')
-      && await db.query('SELECT 1 FROM phone_contacts WHERE owner_id = $1 AND contact_id::text = $2', [creatorId, l.slice(3)])) {
-      return baseNotify(creatorId, kind, '👥 Nouveau message dans tes Groupes.', link, { ...opts, title: '👥 Eaji · Groupes', body: 'Nouveau message dans tes Groupes' });
+      && await db.query('SELECT 1 FROM phone_contacts pc JOIN creators c ON c.id = pc.owner_id WHERE pc.owner_id = $1 AND pc.contact_id::text = $2 AND NOT c.groups_notif', [creatorId, l.slice(3)])) {
+      return baseNotify(creatorId, kind, '👥 Nouveau message dans tes Groupes.', link, { ...opts, from: null, title: '👥 Eaji · Groupes', body: 'Nouveau message dans tes Groupes' });
     }
     if (l.startsWith('group:') && (kind === 'message' || kind === 'appel')) {
       const call = kind === 'appel';
       return baseNotify(creatorId, kind, call ? '📞 Appel vocal en cours dans un de tes groupes. Touche pour rejoindre.' : '👥 Nouveau message dans un de tes groupes.', link,
-        { ...opts, title: '👥 Eaji · Groupes', body: call ? 'Appel vocal de groupe en cours' : 'Nouveau message dans un de tes groupes' });
+        { ...opts, from: null, title: '👥 Eaji · Groupes', body: call ? 'Appel vocal de groupe en cours' : 'Nouveau message dans un de tes groupes' });
     }
   } catch (e) { /* notification normale */ }
   return baseNotify(creatorId, kind, text, link, opts);
@@ -431,6 +442,7 @@ const notifyAdmins = (opts) => push.sendToAdmins(opts).catch(() => 0);
 const security = securityRoutes.makeSecurity({ db, notify, notifyAdmins });
 // « Mes connexions » : chaque connexion (appareil) a son identifiant, qu'on peut couper à distance.
 const sessions = accessRoutes.create({ db });
+const empreinte = empreinteRoutes.create({ db });
 
 // Code secret de 5 chiffres : protège le portefeuille et les groupes (contrôles placés avant toutes les routes).
 const pin = pinRoutes.register({ app, db, bcrypt, requireAuth, rateLimit, decodeSessionToken, notify, security,
@@ -648,8 +660,8 @@ function verifySessionToken(token) {
 
 // Inscription : crée le compte, déclenche l'envoi des deux codes de vérification.
 app.post('/api/auth/register', rateLimit('register', 60, 60 * 60 * 1000, "Trop d'inscriptions depuis ce réseau. Réessaie plus tard."), async (req, res) => {
-  if (await security.isBlocked(req.ip, req.body && req.body.deviceFingerprint)) {
-    await security.log('ip_bloquee', 'alerte', { ip: req.ip, detail: 'Inscription refusée : adresse bloquée' });
+  if (await security.isBlocked(req.ip, req.deviceKey)) {
+    await security.log('ip_bloquee', 'alerte', { ip: req.ip, req, detail: 'Inscription refusée : adresse bloquée' });
     return res.status(403).json({ error: 'Accès bloqué pour raisons de sécurité. Contacte l\'équipe Eaji si c\'est une erreur.' });
   }
   const { name, phone, password, countryCode, primaryContentType, language, currency } = req.body;
@@ -754,8 +766,8 @@ app.post('/api/auth/login', rateLimit('login', 300, 15 * 60 * 1000), rateLimit('
   const ipAddress = req.ip; // vraie adresse (jamais celle envoyée par le téléphone)
   const identifier = String(req.body.identifier || req.body.email || req.body.phone || '');
   // Adresse bloquée par l'administrateur (activité suspecte).
-  if (await security.isBlocked(ipAddress, deviceFingerprint)) {
-    await security.log('ip_bloquee', 'alerte', { identifier, ip: ipAddress, device: deviceFingerprint, detail: 'Connexion refusée : adresse bloquée' });
+  if (await security.isBlocked(ipAddress, req.deviceKey)) {
+    await security.log('ip_bloquee', 'alerte', { identifier, ip: ipAddress, req, detail: 'Connexion refusée : adresse bloquée' });
     return res.status(403).json({ error: 'Accès bloqué pour raisons de sécurité. Contacte l\'équipe Eaji si c\'est une erreur.' });
   }
   // Connexion avec l'email OU le numéro de téléphone.
@@ -768,7 +780,7 @@ app.post('/api/auth/login', rateLimit('login', 300, 15 * 60 * 1000), rateLimit('
     const fails = await db.query(
       "SELECT COUNT(*)::int AS n FROM login_attempts WHERE creator_id = $1 AND success = FALSE AND created_at > now() - interval '15 minutes'", [creator.id]);
     if (fails && fails.n >= 8) {
-      await security.accountLocked({ creatorId: creator.id, ip: ipAddress, device: deviceFingerprint });
+      await security.accountLocked({ creatorId: creator.id, ip: ipAddress, req });
       return res.status(429).json({ error: 'Trop de tentatives sur ce compte. Réessaie dans 15 minutes ou utilise « Mot de passe oublié ».' });
     }
   }
@@ -788,7 +800,7 @@ app.post('/api/auth/login', rateLimit('login', 300, 15 * 60 * 1000), rateLimit('
   await logLoginAttempt({ creatorId: creator?.id, ipAddress, deviceFingerprint, success: !!passwordOk });
 
   if (!passwordOk) {
-    await security.loginFailed({ creatorId: creator?.id, identifier, ip: ipAddress, device: deviceFingerprint });
+    await security.loginFailed({ creatorId: creator?.id, identifier, ip: ipAddress, req });
     // Message clair (au lieu de « invalide ») : on dit ce qui ne va pas et quoi faire.
     if (!creator) {
       return res.status(401).json({ code: 'compte_introuvable', error: via === 'telephone'
@@ -849,7 +861,7 @@ app.post('/api/auth/login/verify-2fa', rateLimit('otp', 300, 15 * 60 * 1000), as
   if (await isPlayReviewCode(creatorId, typed)) return res.json(await finishLogin(creatorId, record.id, req));
   if (!(await bcrypt.compare(typed, record.code_hash))) {
     await db.query('UPDATE account_verifications SET attempts = attempts + 1 WHERE id = $1', [record.id]);
-    await security.codeFailed({ creatorId, ip: req.ip, attempts: Number(record.attempts || 0) });
+    await security.codeFailed({ creatorId, ip: req.ip, attempts: Number(record.attempts || 0), req });
     const left = 4 - Number(record.attempts || 0);
     return res.status(401).json(left > 0
       ? { code: 'code_faux', attemptsLeft: left, error: `Ce code ne correspond pas. Vérifie les 6 chiffres (essais restants : ${left}).` }
@@ -889,6 +901,9 @@ async function finishLogin(creatorId, recordId, req) {
   return { token, mustChangePassword: Boolean(c && c.must_change_password) };
 }
 const firebase = firebaseRoutes.register({ app, db, rateLimit, normalizePhone: extrasRoutes.normalizePhone, finishLogin, security });
+empreinteRoutes.register({ app, db, bcrypt, requireAuth, rateLimit, keys: empreinte, sessions, signSessionToken, security, notify,
+  trySendEmail: (...a) => trySendEmail(...a), pin, phoneModel: securityRoutes.phoneModel,
+  allowedOrigins: new Set(['https://eaji.org', 'https://www.eaji.org', ...(process.env.PUBLIC_SITE_URL ? [new URL(process.env.PUBLIC_SITE_URL).origin] : [])]) });
 
 // SMS réel via Twilio — s'active automatiquement dès que les 3 variables
 // TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN / TWILIO_PHONE_NUMBER sont présentes
@@ -1204,6 +1219,7 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
   await db.query("UPDATE password_help_requests SET status = 'traitee', handled_at = now() WHERE creator_id = $1 AND status = 'en_attente'", [req.creatorId]);
   await security.log('mot_de_passe_change', 'info', { creatorId: req.creatorId, ip: req.ip, detail: 'Mot de passe changé par le propriétaire (autres appareils déconnectés)' });
   if (req.sessionId) await db.query('UPDATE user_sessions SET session_version = $2 WHERE id = $1', [req.sessionId, row.session_version]).catch(() => {});
+  await empreinte.keepOnly(req.creatorId, req.sessionId, req.deviceKey, row.session_version); // ce téléphone garde son empreinte, les autres non
   res.json({ updated: true, token: signSessionToken(req.creatorId, { v: row.session_version, sid: req.sessionId }) });
 });
 
@@ -1413,13 +1429,13 @@ app.post('/api/content', requireAuth, async (req, res) => {
     if (already) return res.status(200).json({ contentId: already.id, status: already.status, duplicate: true });
   }
   const content = await db.query(
-    `INSERT INTO content_items (creator_id, content_type, title, storage_url, file_size_bytes, visibility_scope, duration_seconds, sale_price, status, sound_content_id, ai_generated, ai_source, client_ref)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+    `INSERT INTO content_items (creator_id, content_type, title, storage_url, file_size_bytes, visibility_scope, duration_seconds, sale_price, status, sound_content_id, ai_generated, ai_source, client_ref, allow_download)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
      ON CONFLICT (creator_id, client_ref) WHERE client_ref IS NOT NULL DO NOTHING RETURNING id, status`,
     [req.creatorId, contentType, title, storageUrl, fileSizeBytes || null, visibilityScope || 'public', durationSeconds, sale.skip ? null : sale.value,
      // Détection de nudité impossible sur le téléphone (pas de réseau…) : la publication attend l'équipe Eaji.
      !textOnly && req.body.safetyCheck === 'non_verifie' ? 'en_revue' : 'actif', soundId,
-     aiMarkers.length > 0, aiMarkers.length ? `Marque IA dans le fichier : ${aiMarkers.join(', ')}` : null, clientRef]
+     aiMarkers.length > 0, aiMarkers.length ? `Marque IA dans le fichier : ${aiMarkers.join(', ')}` : null, clientRef, req.body.allowDownload !== false]
   );
   if (!content) { // le même envoi est arrivé en même temps par un autre chemin : un seul est gardé
     const same = await db.query('SELECT id, status FROM content_items WHERE creator_id = $1 AND client_ref = $2', [req.creatorId, clientRef]);
@@ -1723,7 +1739,7 @@ async function feedIds(viewerId, country) {
 async function feedItems(viewerId, country, contentId, onlyIds) {
   const items = await db.all(
     `SELECT c.id, c.title, c.content_type, c.created_at, c.visibility_scope,
-            c.storage_url, c.duration_seconds, c.sale_price, c.sound_content_id, c.ai_generated, c.media_width, c.media_height, c.text_bg, (c.storage_url = '') AS text_only, c.thumb_key,
+            c.storage_url, c.duration_seconds, c.sale_price, c.sound_content_id, c.ai_generated, c.media_width, c.media_height, c.text_bg, (c.storage_url = '') AS text_only, c.thumb_key, c.light_key, c.allow_download,
             (SELECT s.title FROM content_items s WHERE s.id = c.sound_content_id) AS sound_title,
             (SELECT scr.name FROM content_items s JOIN creators scr ON scr.id = s.creator_id WHERE s.id = c.sound_content_id) AS sound_creator_name,
             cr.id AS creator_id, cr.name AS creator_name, cr.country_code AS creator_country, cr.photo_url AS creator_photo_key,
@@ -1764,6 +1780,8 @@ async function feedItems(viewerId, country, contentId, onlyIds) {
     item.locked = a.locked;
     // Contenu payant pas encore débloqué : le fichier n'est pas envoyé.
     item.fileUrl = a.locked ? null : await createDownloadUrl(item.storage_url).catch(() => null);
+    if (!a.locked && item.light_key) item.lightUrl = await createDownloadUrl(item.light_key).catch(() => null); // données mobiles, réseau faible
+    delete item.light_key;
     item.thumbUrl = item.thumb_key ? await createDownloadUrl(item.thumb_key).catch(() => null) : null;
     delete item.thumb_key;
     item.creator_photo = await createDownloadUrl(item.creator_photo_key).catch(() => null);
@@ -1855,7 +1873,7 @@ app.get('/api/creators/:id/public', async (req, res) => {
     ? Boolean(await db.query('SELECT 1 FROM follows WHERE follower_id = $1 AND followed_id = $2', [viewerId, creator.id]))
     : false;
   const contents = await db.all(
-    `SELECT id, title, content_type, created_at, duration_seconds, sale_price, creator_id, visibility_scope, storage_url, media_width, media_height, text_bg,
+    `SELECT id, title, content_type, created_at, duration_seconds, sale_price, creator_id, visibility_scope, storage_url, light_key, media_width, media_height, text_bg, allow_download,
             $4::boolean AS creator_monetized,
             (SELECT COUNT(*) FROM content_likes WHERE content_id = content_items.id) AS like_count,
             (SELECT COUNT(*) FROM content_comments WHERE content_id = content_items.id) AS comment_count
@@ -1895,9 +1913,10 @@ app.get('/api/creators/:id/public', async (req, res) => {
         const a = access.get(c.id);
         out.push({ id: c.id, title: c.title, content_type: c.content_type, created_at: c.created_at, visibility_scope: c.visibility_scope,
                    duration_seconds: c.duration_seconds, price: a.price, for_sale: a.forSale, locked: a.locked,
-                   like_count: c.like_count, comment_count: c.comment_count, creator_monetized: c.creator_monetized, text_bg: c.text_bg, text_only: c.storage_url === '',
+                   like_count: c.like_count, comment_count: c.comment_count, creator_monetized: c.creator_monetized, text_bg: c.text_bg, text_only: c.storage_url === '', allow_download: c.allow_download,
                    creator_earns: Boolean(c.creator_monetized && creatorPremium),
-                   fileUrl: a.locked ? null : await createDownloadUrl(c.storage_url).catch(() => null) });
+                   fileUrl: a.locked ? null : await createDownloadUrl(c.storage_url).catch(() => null),
+                   lightUrl: a.locked || !c.light_key ? undefined : await createDownloadUrl(c.light_key).catch(() => null) });
       }
       return out;
     })(),
@@ -2022,7 +2041,7 @@ app.post('/api/content/:id/comments', requireAuth, async (req, res) => {
     const name = (who && who.name) || 'Quelqu\'un';
     const extrait = String(text).trim().slice(0, 80);
     notify(parent.creator_id, 'commentaire', `💬 ${name} a répondu à ton commentaire : « ${extrait} »`, `post:${req.params.id}`,
-      { title: `💬 ${name}`, body: `A répondu à ton commentaire : ${extrait}` }).catch(() => {});
+      { from: req.creatorId, title: `💬 ${name}`, body: `A répondu à ton commentaire : ${extrait}` }).catch(() => {});
   }
   res.status(201).json({ commentId: comment.id, parentId });
 });
@@ -2105,7 +2124,29 @@ app.patch('/api/creators/me/profile', requireAuth, async (req, res) => {
   res.json({ updated: true });
 });
 
-// Changement de numéro de téléphone : jamais direct — un code de vérification
+// Changer de numéro : confirmé par le mot de passe du compte. Le propriétaire est prévenu (cloche, téléphone, email).
+app.post('/api/auth/change-phone', requireAuth, rateLimit('changenumero', 8, 15 * 60 * 1000, 'Trop d\'essais. Réessaie dans 15 minutes.', (req) => req.creatorId), async (req, res) => {
+  const me = await db.query('SELECT phone, email, country_code, password_hash FROM creators WHERE id = $1', [req.creatorId]);
+  if (!req.body.password) return res.status(400).json({ error: 'Écris ton mot de passe pour confirmer.' });
+  if (!me || !(await bcrypt.compare(String(req.body.password), me.password_hash))) {
+    await security.log('numero_refuse', 'alerte', { creatorId: req.creatorId, ip: req.ip, req, detail: 'Changement de numéro refusé : mot de passe faux' });
+    return res.status(403).json({ code: 'mot_de_passe', error: 'Mot de passe incorrect.' });
+  }
+  const newPhone = extrasRoutes.normalizePhone(req.body.newPhone, me.country_code) || String(req.body.newPhone || '').replace(/[\s.()-]/g, '');
+  if (!/^\+?\d{8,16}$/.test(newPhone)) return res.status(400).json({ error: 'Numéro de téléphone invalide.' });
+  if (newPhone === me.phone) return res.status(400).json({ error: 'C\'est déjà ton numéro.' });
+  const taken = (await extrasRoutes.findAccount(db, newPhone, me.country_code, { excludeId: req.creatorId })).creator;
+  if (taken) return res.status(409).json({ error: 'Ce numéro est déjà utilisé par un autre compte.' });
+  await db.query('UPDATE creators SET phone = $1 WHERE id = $2', [newPhone, req.creatorId]);
+  const end = (p) => '•••' + String(p || '').slice(-4);
+  await security.log('numero_change', 'info', { creatorId: req.creatorId, ip: req.ip, req, detail: `Numéro de téléphone changé avec le mot de passe (${end(me.phone)} → ${end(newPhone)})` });
+  const warn = `Le numéro de téléphone de ton compte Eaji vient d'être changé (nouveau : ${end(newPhone)}). Si ce n'est pas toi, change ton mot de passe tout de suite et préviens l'équipe Eaji.`;
+  notify(req.creatorId, 'securite', `📱 ${warn}`, 's-profil', { title: 'Numéro changé', body: `Nouveau numéro : ${end(newPhone)}` }).catch(() => {});
+  if (me.email) trySendEmail(me.email, 'Eaji — ton numéro de téléphone a été changé', warn).catch(() => {});
+  res.json({ updated: true, phone: newPhone });
+});
+
+// Ancienne façon (pages pas encore à jour) : un code de vérification
 // est d'abord envoyé au NOUVEAU numéro, pour prouver qu'on le contrôle bien.
 app.post('/api/auth/change-phone/request', requireAuth, async (req, res) => {
   const me0 = await db.query('SELECT country_code FROM creators WHERE id = $1', [req.creatorId]);
@@ -2204,7 +2245,8 @@ advertiseRoutes.register({ app, db, requireAdminPrincipal, requireAdminPermissio
 // Lecteur de musique : paroles des chansons (écrites par le créateur ou automatiques).
 const music = musicRoutes.register({ app, db, requireAuth, optionalViewerId });
 securityRoutes.register({ app, db, requireAdminPermission, security, notify });
-const chat = chatRoutes.register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, notify, groupsOpen: (req) => pin.groupsOpen(req) });
+const chat = chatRoutes.register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, notify, groupsOpen: (req) => pin.groupsOpen(req), invited: (id) => appels.invited(id) });
+const appels = appelsRoutes.register({ app, db, requireAuth, rateLimit, isBlockedBetween, push, fcm, maxPeople: chatRoutes.MAX_CALL_PARTICIPANTS });
 const watch = watchRoutes.register({ app, db, requireAdminPermission, requireAdminPrincipal, createDownloadUrl, STORAGE_CONNECTED });
 statusRoutes.register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, notify, STORAGE_CONNECTED, watch });
 const engage = engageRoutes.register({ app, db, requireAuth, requireAdminPrincipal, optionalViewerId, verifySessionToken, signSessionToken, notify, feedItems, security,
@@ -2217,10 +2259,12 @@ extrasRoutes.register({
   notifyAdmins, rateLimit, getSecret: () => SESSION_SECRET,
 });
 accessRoutes.register({ app, db, bcrypt, requireAuth, rateLimit, findAccount: extrasRoutes.findAccount, trySendEmail, notify, security,
-  sealTemp: extrasRoutes.sealTemp, getSecret: () => SESSION_SECRET, signSessionToken, sessions,
+  sealTemp: extrasRoutes.sealTemp, getSecret: () => SESSION_SECRET, signSessionToken, sessions, empreinte,
   sendSms: SMS_PROVIDER_CONNECTED ? sendSmsReal : null, notifyAdmins,
   whatsapp, normalizePhone: extrasRoutes.normalizePhone, getFirebase: () => firebase });
 const thumbs = videoThumbs.register({ db, createDownloadUrl, uploadThroughServer, buildStorageKey });
+if (STORAGE_CONNECTED) videoLegere.start({ db, isLeader: leader.isLeader, createDownloadUrl, uploadThroughServer, buildStorageKey,
+  firstMs: Number(process.env.EAJI_LEGERES_DEBUT_MS) || undefined, everyMs: Number(process.env.EAJI_LEGERES_TOUTES_MS) || undefined });
 downloadRoutes.register({ app, db, feedItems, optionalViewerId, createDownloadUrl, uploadThroughServer, buildStorageKey, rateLimit });
 setTimeout(() => thumbs.available(), 3000); // vérifie ffmpeg une fois, peu après le démarrage
 app.get('/api/apercu/status', (req, res) => res.json({ ffmpeg: thumbs.available() }));
@@ -2260,7 +2304,7 @@ async function parseSalePrice(raw, creatorId) {
 app.get('/api/my/content', requireAuth, async (req, res) => {
   const items = await db.all(
     `SELECT c.id, c.title, c.content_type, c.visibility_scope, c.created_at, c.view_count, c.duration_seconds, c.sale_price, c.ai_generated,
-            c.text_bg, (c.storage_url = '') AS text_only, (c.thumb_key IS NOT NULL) AS has_thumb, c.storage_url, c.media_width, c.media_height,
+            c.text_bg, (c.storage_url = '') AS text_only, (c.thumb_key IS NOT NULL) AS has_thumb, c.storage_url, c.media_width, c.media_height, c.allow_download,
             (SELECT COUNT(*)::int FROM content_access WHERE content_id = c.id) AS sales_count,
             (SELECT COUNT(*)::int FROM content_likes WHERE content_id = c.id) AS like_count
      FROM content_items c WHERE c.creator_id = $1 AND c.status = 'actif' ORDER BY c.created_at DESC`,
@@ -2296,9 +2340,11 @@ app.patch('/api/my/content/:id', requireAuth, async (req, res) => {
   }
   const updated = await db.query(
     `UPDATE content_items SET title = COALESCE($1, title), visibility_scope = COALESCE($2, visibility_scope), edited_at = now(),
-            sale_price = CASE WHEN $5::boolean THEN sale_price ELSE $6::numeric END
+            sale_price = CASE WHEN $5::boolean THEN sale_price ELSE $6::numeric END,
+            allow_download = COALESCE($7::boolean, allow_download)
      WHERE id = $3 AND creator_id = $4 AND status = 'actif' RETURNING id`,
-    [title, scope || null, req.params.id, req.creatorId, Boolean(sale.skip), sale.skip ? null : sale.value]
+    [title, scope || null, req.params.id, req.creatorId, Boolean(sale.skip), sale.skip ? null : sale.value,
+     typeof req.body.allowDownload === 'boolean' ? req.body.allowDownload : null]
   );
   if (!updated) return res.status(404).json({ error: 'Publication introuvable.' });
   res.json({ updated: true });
@@ -2509,7 +2555,7 @@ app.post('/api/calls', requireAuth, async (req, res) => {
 // L'appelé demande régulièrement s'il a un appel entrant.
 app.get('/api/calls/incoming', requireAuth, async (req, res) => {
   const call = await db.query(
-    `SELECT c.id, c.kind, c.offer_sdp, cr.name AS caller_name, c.caller_id
+    `SELECT c.id, c.kind, c.offer_sdp, cr.name AS caller_name, c.caller_id, c.conf_id
      FROM calls c JOIN creators cr ON cr.id = c.caller_id
      WHERE c.callee_id = $1 AND c.status = 'ringing' AND c.created_at > now() - interval '60 seconds'
      ORDER BY c.created_at DESC LIMIT 1`,
@@ -2517,6 +2563,8 @@ app.get('/api/calls/incoming', requireAuth, async (req, res) => {
   );
   // L'appel est arrivé sur le téléphone de l'appelé : l'appelant voit « Ça sonne ».
   if (call) await db.query('UPDATE calls SET delivered_at = COALESCE(delivered_at, now()) WHERE id = $1', [call.id]);
+  // Appel à plusieurs : qui d'autre est déjà dans la communication.
+  if (call && call.conf_id) call.with_names = (await appels.present(call.conf_id, call.caller_id)).map((p) => p.name).slice(0, 7);
   res.json({ call: call || null });
 });
 
@@ -2551,6 +2599,7 @@ app.get('/api/calls/history', requireAuth, async (req, res) => {
 app.get('/api/calls/:id', requireAuth, async (req, res) => {
   const call = await db.query(
     `SELECT id, status, kind, answer_sdp, caller_id, callee_id, created_at, answered_at, delivered_at IS NOT NULL AS delivered,
+            restart_seq, restart_offer, restart_answer, restart_wanted, conf_id,
             CASE WHEN caller_id = $2 THEN callee_ice ELSE caller_ice END AS ice FROM calls WHERE id = $1 AND (caller_id = $2 OR callee_id = $2)`,
     [req.params.id, req.creatorId]
   );
@@ -2559,7 +2608,7 @@ app.get('/api/calls/:id', requireAuth, async (req, res) => {
     await db.query("UPDATE calls SET status = 'missed', updated_at = now() WHERE id = $1", [call.id]);
     call.status = 'missed';
   }
-  res.json({ call });
+  res.json({ call: appelsRoutes.progress(call, req.creatorId, req.query) });
 });
 
 app.post('/api/calls/:id/answer', requireAuth, async (req, res) => {
@@ -2655,7 +2704,7 @@ app.get('/api/conversations', requireAuth, async (req, res) => {
   const contactIds = new Set((await db.all('SELECT contact_id FROM phone_contacts WHERE owner_id = $1', [req.creatorId])).map((r) => r.contact_id));
   const groupsOpen = contactIds.size ? await pin.groupsOpen(req) : true;
   for (const c of conversations) {
-    c.online = isOnline(c.other_seen); c.unread = unreadBy.get(c.other_id) || 0; c.otherPhotoUrl = await createDownloadUrl(c.other_photo).catch(() => null); delete c.other_photo;
+    c.online = isOnline(c.other_seen); if (c.online) c.other_seen = null; c.unread = unreadBy.get(c.other_id) || 0; c.otherPhotoUrl = await createDownloadUrl(c.other_photo).catch(() => null); delete c.other_photo;
     c.isContact = contactIds.has(c.other_id);
     if (c.isContact) c.last_text = groupsOpen ? '' : '🔒'; // l'aperçu ne sort pas de « Groupes »
   }
@@ -2686,7 +2735,19 @@ app.get('/api/messages/:withCreatorId', requireAuth, async (req, res) => {
   for (const m of messages) await chat.withUrls(m);
   await db.query('UPDATE direct_messages SET read_at = now() WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL', [req.creatorId, req.params.withCreatorId]);
   const other = await db.query('SELECT last_seen_at FROM creators WHERE id = $1', [req.params.withCreatorId]).catch(() => null);
-  res.json({ messages, contact: other ? { online: isOnline(other.last_seen_at), lastSeen: other.last_seen_at } : null });
+  const live = other && isOnline(other.last_seen_at); // en ligne : l'heure change sans arrêt, elle n'est pas envoyée (sinon tout repart à chaque fois)
+  res.json({ messages, contact: other ? { online: live, lastSeen: live ? null : other.last_seen_at } : null });
+});
+
+// Derniers messages avec une personne : réponse directe depuis une notification, sans ouvrir la conversation.
+app.get('/api/messages/:withCreatorId/recent', requireAuth, async (req, res) => {
+  const rows = await db.all(
+    `SELECT id, sender_id = $1 AS mine, CASE WHEN deleted_at IS NOT NULL THEN '🚫 Message supprimé' ELSE text END AS text,
+            audio_key IS NOT NULL AS voice, CASE WHEN deleted_at IS NULL THEN file_name END AS file, shared_content_id IS NOT NULL AS shared, created_at
+     FROM direct_messages WHERE (sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1)
+     ORDER BY created_at DESC LIMIT 4`, [req.creatorId, req.params.withCreatorId]);
+  await db.query('UPDATE direct_messages SET read_at = now() WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL', [req.creatorId, req.params.withCreatorId]);
+  res.json({ messages: rows.reverse() });
 });
 
 app.post('/api/messages/:withCreatorId', requireAuth, async (req, res) => {
@@ -3174,7 +3235,7 @@ app.post('/api/admin/auth/login', rateLimit('adminlogin', 15, 15 * 60 * 1000), a
   const { phone, password, deviceFingerprint } = req.body;
   const ipAddress = req.ip; // vraie adresse IP, jamais celle envoyée par le navigateur
 
-  if (await isBlocklisted(ipAddress, deviceFingerprint)) {
+  if (await security.isBlocked(ipAddress, req.deviceKey)) {
     return res.status(403).json({ error: 'Accès bloqué.' });
   }
 
@@ -3191,7 +3252,7 @@ app.post('/api/admin/auth/login', rateLimit('adminlogin', 15, 15 * 60 * 1000), a
     'INSERT INTO admin_login_attempts (phone_attempted, ip_address, device_fingerprint, success) VALUES ($1, $2, $3, $4)',
     [phone, ipAddress, deviceFingerprint, !!passwordOk]
   );
-  if (!passwordOk) await security.log('admin_connexion_echouee', 'critique', { identifier: phone, ip: ipAddress, device: deviceFingerprint, detail: `Mot de passe administrateur faux (numéro ${String(phone || '').slice(0, 20)})` });
+  if (!passwordOk) await security.log('admin_connexion_echouee', 'critique', { identifier: phone, ip: ipAddress, req, detail: `Mot de passe administrateur faux (numéro ${String(phone || '').slice(0, 20)})` });
 
   if (!passwordOk) {
     const recentFailures = await db.query(
@@ -3249,7 +3310,7 @@ app.post('/api/admin/auth/login/verify-2fa', rateLimit('adminotp', 15, 15 * 60 *
   const ok = byKey || (record.kind !== 'cle' && /^\d{6}$/.test(typed) && await bcrypt.compare(typed, record.code_hash));
   if (!ok) {
     await db.query('UPDATE admin_verifications SET attempts = attempts + 1 WHERE id = $1', [record.id]);
-    await security.log('admin_code_faux', 'critique', { ip: req.ip, detail: `Code (ou clé de secours) faux pour l'administrateur ${admin.name}.` }).catch(() => {});
+    await security.log('admin_code_faux', 'critique', { ip: req.ip, req, detail: `Code (ou clé de secours) faux pour l'administrateur ${admin.name}.` }).catch(() => {});
     return res.status(401).json({ error: `Code invalide (essais restants : ${Math.max(0, 4 - Number(record.attempts || 0))}).` });
   }
   await db.query('UPDATE admin_verifications SET verified = TRUE WHERE admin_id = $1 AND verified = FALSE', [adminId]);
@@ -3280,14 +3341,6 @@ async function sendAdminVerificationCode(admin, phone, req = null) {
 // suit empile plusieurs couches (détection, alerte humaine, blocage) plutôt que
 // de prétendre à une sécurité absolue.
 
-async function isBlocklisted(ipAddress, deviceFingerprint) {
-  const hit = await db.query(
-    'SELECT 1 FROM security_blocklist WHERE ip_address = $1 OR device_fingerprint = $2',
-    [ipAddress, deviceFingerprint]
-  );
-  return !!hit;
-}
-
 // Jimmy Komba confirme par le code reçu par SMS pour bloquer définitivement
 // la source d'une tentative suspecte.
 app.post('/api/admin/security/confirm-block', async (req, res) => {
@@ -3301,8 +3354,8 @@ app.post('/api/admin/security/confirm-block', async (req, res) => {
   }
   await db.query('UPDATE admin_security_alerts SET confirmed_block = TRUE WHERE id = $1', [alert.id]);
   await db.query(
-    "INSERT INTO security_blocklist (ip_address, device_fingerprint, reason) VALUES ($1, $2, 'tentative suspecte sur le compte administrateur')",
-    [alert.ip_address, alert.device_fingerprint]
+    "INSERT INTO security_blocklist (ip_address, device_fingerprint, reason, real_ip) VALUES ($1, $2, 'tentative suspecte sur le compte administrateur', TRUE)",
+    [blockKey(alert.ip_address), alert.device_fingerprint]
   );
   res.json({ blocked: true });
 });

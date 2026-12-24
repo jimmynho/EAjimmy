@@ -730,7 +730,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       if (!isGiftLike && content && !(await premiumUntil(content.creator_id))) {
         const who = await db.query('SELECT name FROM creators WHERE id = $1', [p.payer_id]);
         const what = p.purpose === 'video' ? 'a payé pour regarder ta vidéo' : 'a acheté ton contenu';
-        await notify(content.creator_id, 'vente', `💡 ${who ? who.name : 'Quelqu\'un'} ${what}. Passe au Premium pour être payé sur tes contenus (tu aurais reçu ${split.creator} $ ici).`, 's-paiements');
+        await notify(content.creator_id, 'vente', `💡 ${who ? who.name : 'Quelqu\'un'} ${what}. Passe au Premium pour être payé sur tes contenus (tu aurais reçu ${split.creator} $ ici).`, 's-paiements', { from: p.payer_id });
         await ledger('eaji', null, source, amount);
         return;
       }
@@ -738,7 +738,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
         const who = await db.query('SELECT name FROM creators WHERE id = $1', [p.payer_id]);
         const what = { video: 'a payé pour regarder ta vidéo', achat: 'a acheté ton contenu', cadeau: `t'a envoyé un cadeau de ${amount} $`,
           soutien: `a soutenu ta publication avec ${amount} $` }[p.purpose];
-        await notify(content.creator_id, isGiftLike ? 'cadeau' : 'vente', `${p.purpose === 'soutien' ? '💛' : '🎁'} ${who ? who.name : 'Quelqu\'un'} ${what} (+${creatorPart} $ pour toi).`, 's-paiements');
+        await notify(content.creator_id, isGiftLike ? 'cadeau' : 'vente', `${p.purpose === 'soutien' ? '💛' : '🎁'} ${who ? who.name : 'Quelqu\'un'} ${what} (+${creatorPart} $ pour toi).`, 's-paiements', { from: p.payer_id });
       }
       await ledger('eaji', null, source + share.tag, eajiPart);
       await ledger('createur', content ? content.creator_id : null, source, creatorPart);
@@ -756,7 +756,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       await db.query(
         "INSERT INTO live_events (live_id, author_id, kind, text, amount_usd) VALUES ($1, $2, 'cadeau', $3, $4)",
         [p.target_id, p.payer_id, `${payer ? payer.name : 'Quelqu\'un'} a envoyé un cadeau de ${amount} $ 🎁`, amount]);
-      await notify(live.creator_id, 'cadeau', `🎁 ${payer ? payer.name : 'Quelqu\'un'} t'a envoyé un cadeau de ${amount} $ pendant ton live (+${split.creator} $ pour toi).`, 's-paiements');
+      await notify(live.creator_id, 'cadeau', `🎁 ${payer ? payer.name : 'Quelqu\'un'} t'a envoyé un cadeau de ${amount} $ pendant ton live (+${split.creator} $ pour toi).`, 's-paiements', { from: p.payer_id });
     } else if (p.purpose === 'sans_marque') {
       // Un téléchargement sans la marque, pour cette publication (tout l'argent revient à Eaji).
       await db.query('INSERT INTO download_passes (payment_id, content_id, payer_id) VALUES ($1, $2, $3) ON CONFLICT (payment_id) DO NOTHING', [p.id, p.target_id, p.payer_id]);
@@ -770,7 +770,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       await ledger('createur', live ? live.creator_id : null, 'billet_live', split.creator);
       if (live) {
         const payer = await db.query('SELECT name FROM creators WHERE id = $1', [p.payer_id]);
-        await notify(live.creator_id, 'vente', `🎟️ ${payer ? payer.name : 'Quelqu\'un'} a acheté un billet pour ton live (+${split.creator} $ pour toi).`, 's-paiements');
+        await notify(live.creator_id, 'vente', `🎟️ ${payer ? payer.name : 'Quelqu\'un'} a acheté un billet pour ton live (+${split.creator} $ pour toi).`, 's-paiements', { from: p.payer_id });
       }
     } else if (p.purpose === 'don') {
       await ledger('eaji', null, 'don', amount);

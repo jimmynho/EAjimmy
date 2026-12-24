@@ -19,6 +19,8 @@ const MIGRATIONS = [
      read_at TIMESTAMPTZ,
      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
   'CREATE INDEX IF NOT EXISTS notifications_creator_idx ON notifications (creator_id, id DESC)',
+  // Personne à l'origine de la notification : on touche son nom pour lui répondre directement.
+  'ALTER TABLE notifications ADD COLUMN IF NOT EXISTS from_id UUID',
   `CREATE TABLE IF NOT EXISTS monthly_payouts (
      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
      period TEXT NOT NULL,
@@ -142,7 +144,9 @@ function makeNotifier(db, sendPush) {
     if (!creatorId) return;
     if (opts.inApp !== false) {
       try {
-        await db.query('INSERT INTO notifications (creator_id, kind, text, link) VALUES ($1, $2, $3, $4)', [creatorId, kind, String(text).slice(0, 300), link]);
+        // opts.from : la personne concernée (null = cachée, comme dans « Groupes ») ; sinon celle du lien (message, abonnement).
+        const from = opts.from !== undefined ? opts.from : (/^(?:dm|creator):([0-9a-f-]{36})$/i.exec(String(link || '')) || [])[1] || null;
+        await db.query('INSERT INTO notifications (creator_id, kind, text, link, from_id) VALUES ($1, $2, $3, $4, $5)', [creatorId, kind, String(text).slice(0, 300), link, from]);
       } catch (e) { console.error('[Eaji] Notification non enregistrée :', e.message); }
     }
     // Sur l'appareil (écran verrouillé compris), sans faire attendre la personne qui agit.
@@ -442,7 +446,23 @@ function register({ app, db, bcrypt, requireAuth, requireAdminPrincipal, require
   // ==================== 4. NOTIFICATIONS ====================
   app.get('/api/notifications', requireAuth, async (req, res) => {
     const items = await db.all(
-      'SELECT id, kind, text, link, read_at, created_at FROM notifications WHERE creator_id = $1 ORDER BY id DESC LIMIT 50', [req.creatorId]);
+      'SELECT id, kind, text, link, read_at, created_at, from_id FROM notifications WHERE creator_id = $1 ORDER BY id DESC LIMIT 50', [req.creatorId]);
+    // La personne de chaque notification (nom, photo) : on peut lui répondre sans ouvrir Messages.
+    // Les notifications de « Groupes » (« 👥 Nouveau message… ») ne disent jamais qui a écrit.
+    const linkId = (n, re) => (re.exec(String(n.link || '')) || [])[1] || null;
+    const posts = [...new Set(items.filter((n) => !n.from_id && n.kind === 'nouvelle_publication').map((n) => linkId(n, /^post:([0-9a-f-]{36})$/i)).filter(Boolean))];
+    const authors = posts.length ? new Map((await db.all('SELECT id, creator_id FROM content_items WHERE id = ANY($1::uuid[])', [posts])).map((c) => [c.id, c.creator_id])) : new Map();
+    const who = (n) => (String(n.text).startsWith('👥 Nouveau message') ? null
+      : n.from_id || linkId(n, /^(?:dm|creator):([0-9a-f-]{36})$/i) || authors.get(linkId(n, /^post:([0-9a-f-]{36})$/i)) || null);
+    const ids = [...new Set(items.map(who).filter((id) => id && id !== req.creatorId))];
+    const people = new Map();
+    if (ids.length) {
+      for (const p of await db.all(`SELECT id, name, photo_url FROM creators cr WHERE id = ANY($1::uuid[]) AND account_status = 'actif'
+          AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = cr.id AND b.blocked_id = $2) OR (b.blocker_id = $2 AND b.blocked_id = cr.id))`, [ids, req.creatorId])) {
+        people.set(p.id, { id: p.id, name: p.name, photoUrl: await createDownloadUrl(p.photo_url).catch(() => null) });
+      }
+    }
+    items.forEach((n) => { n.from = people.get(who(n)) || null; delete n.from_id; });
     const unread = await db.query('SELECT COUNT(*)::int AS n FROM notifications WHERE creator_id = $1 AND read_at IS NULL', [req.creatorId]);
     res.json({ items, unread: unread.n });
   });

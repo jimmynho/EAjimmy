@@ -14,6 +14,7 @@
 //
 // Les règles internes de rémunération ne sont jamais données à l'IA ni aux utilisateurs.
 const crypto = require('crypto');
+const { blockKey, isRelay } = require('./real-ip'); // vraie adresse du visiteur (jamais celle d'un relais)
 
 const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS agent_actions (
@@ -214,7 +215,7 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
   let blocks = { at: 0, ips: new Map(), devices: new Map() };
   async function loadBlocks(force) {
     if (!force && Date.now() - blocks.at < 20000) return blocks;
-    const rows = await db.all('SELECT ip_address, device_fingerprint, agent_scope FROM security_blocklist').catch(() => null);
+    const rows = await db.all('SELECT ip_address, device_fingerprint, agent_scope FROM security_blocklist WHERE real_ip OR ip_address IS NULL').catch(() => null);
     if (!rows) return blocks;
     const ips = new Map(), devices = new Map();
     rows.forEach((r) => { if (r.ip_address) ips.set(r.ip_address, r.agent_scope || 'total'); if (r.device_fingerprint) devices.set(r.device_fingerprint, r.agent_scope || 'total'); });
@@ -223,15 +224,17 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
   }
   // Adresse d'où un administrateur s'est connecté (30 derniers jours) : jamais bloquée par l'agent.
   async function trusted(ip) {
-    const r = await db.query("SELECT 1 FROM agent_trusted_ips WHERE ip = $1 AND last_seen > now() - interval '30 days'", [ip]).catch(() => null);
+    const r = await db.query("SELECT 1 FROM agent_trusted_ips WHERE ip = $1 AND last_seen > now() - interval '30 days'", [blockKey(ip)]).catch(() => null);
     return Boolean(r);
   }
   async function blockSource({ ip = null, device = null, scope = 'robots', reason }) {
     if (!(await settings()).securite) return null;
-    if (ip && await trusted(ip)) return null;
+    // Jamais l'adresse d'un relais (Cloudflare, hébergeur) : tous les visiteurs passent par elle.
+    if (ip && (isRelay(ip) || await trusted(ip))) return null;
+    if (ip) ip = blockKey(ip);
     const exists = await db.query('SELECT id FROM security_blocklist WHERE ($1::text IS NOT NULL AND ip_address = $1) OR ($2::text IS NOT NULL AND device_fingerprint = $2)', [ip, device]).catch(() => null);
     if (exists) return null;
-    const b = await db.query('INSERT INTO security_blocklist (ip_address, device_fingerprint, reason, agent_scope) VALUES ($1, $2, $3, $4) RETURNING id',
+    const b = await db.query('INSERT INTO security_blocklist (ip_address, device_fingerprint, reason, agent_scope, real_ip) VALUES ($1, $2, $3, $4, TRUE) RETURNING id',
       [ip, device, short('🤖 Eajimmy AI : ' + reason, 200), scope]).catch(() => null);
     if (!b) return null;
     await act('blocage', ip ? 'ip' : 'appareil', ip || device, reason, b.id);
@@ -255,7 +258,8 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
         const list = (strikes.get(ip) || []).filter((t) => Date.now() - t < 10 * 60 * 1000);
         list.push(Date.now()); strikes.set(ip, list);
         if (strikes.size > 20000) strikes.clear();
-        if (list.length >= 3) blockSource({ ip, scope: 'total', reason: 'Robot qui cherche des failles (fichiers secrets, WordPress, injections)' }).catch(() => {});
+        // « robots » : l'application Eaji des vrais téléphones qui partagent cette adresse (même opérateur) continue de marcher.
+        if (list.length >= 3) blockSource({ ip, scope: 'robots', reason: 'Robot qui cherche des failles (fichiers secrets, WordPress, injections)' }).catch(() => {});
         return res.status(404).json({ error: 'Introuvable.' });
       }
       if (!req.path.startsWith('/api/') || req.path === '/api/health') return next();
@@ -266,17 +270,17 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
       if (tok && tok.typ === 'admin') {
         if (Date.now() - (trustSeen.get(ip) || 0) > 60 * 60 * 1000) {
           trustSeen.set(ip, Date.now());
-          db.query('INSERT INTO agent_trusted_ips (ip) VALUES ($1) ON CONFLICT (ip) DO UPDATE SET last_seen = now()', [ip]).catch(() => {});
+          db.query('INSERT INTO agent_trusted_ips (ip) VALUES ($1) ON CONFLICT (ip) DO UPDATE SET last_seen = now()', [blockKey(ip)]).catch(() => {});
         }
         return next();
       }
       const b = await loadBlocks();
-      const ipScope = b.ips.get(ip), devScope = req.deviceKey ? b.devices.get(req.deviceKey) : null;
+      const ipScope = b.ips.get(blockKey(ip)), devScope = req.deviceKey ? b.devices.get(req.deviceKey) : null;
       if (!ipScope && !devScope) return next();
       // Adresse bloquée mais téléphone connecté à son compte (réseau partagé) : il continue, sauf si son appareil est bloqué.
       if (!devScope && tok && tok.sub) return next();
       // Blocage « robots » : l'application Eaji d'un vrai téléphone passe ; les programmes non.
-      if (!devScope && ipScope === 'robots' && req.deviceKey) return next();
+      if (!devScope && ipScope === 'robots' && (req.deviceKey || req.headers['x-eaji-admin-device'])) return next();
       return res.status(403).json({ code: 'bloque_securite',
         error: `Accès bloqué par la sécurité d'Eaji (activité suspecte). Seul l'administrateur peut le débloquer : écris-lui sur WhatsApp au ${WHATSAPP}.` });
     };
@@ -287,7 +291,7 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
     if (!(await settings()).securite) return;
     const logins = await db.all(
       `SELECT ip_address AS ip, COUNT(*)::int AS fails, COUNT(DISTINCT COALESCE(creator_id::text, identifier))::int AS accounts
-       FROM security_events WHERE kind = 'connexion_echouee' AND created_at > now() - interval '15 minutes' AND ip_address IS NOT NULL
+       FROM security_events WHERE kind = 'connexion_echouee' AND created_at > now() - interval '15 minutes' AND ip_address IS NOT NULL AND real_ip
        GROUP BY ip_address HAVING COUNT(*) >= 20 OR COUNT(DISTINCT COALESCE(creator_id::text, identifier)) >= 8`).catch(() => []);
     for (const r of logins) {
       await blockSource({ ip: r.ip, scope: r.fails >= 60 ? 'total' : 'robots',
@@ -295,11 +299,11 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
     }
     const codes = await db.all(
       `SELECT ip_address AS ip, COUNT(*)::int AS n FROM security_events WHERE kind = 'code_faux' AND created_at > now() - interval '15 minutes'
-       AND ip_address IS NOT NULL GROUP BY ip_address HAVING COUNT(*) >= 15`).catch(() => []);
+       AND ip_address IS NOT NULL AND real_ip GROUP BY ip_address HAVING COUNT(*) >= 15`).catch(() => []);
     for (const r of codes) await blockSource({ ip: r.ip, reason: `${r.n} codes de confirmation faux en 15 minutes (devinette de codes)` });
     const admin = await db.all(
       `SELECT ip_address AS ip, COUNT(*)::int AS n FROM security_events WHERE kind = 'admin_connexion_echouee' AND created_at > now() - interval '1 hour'
-       AND ip_address IS NOT NULL GROUP BY ip_address HAVING COUNT(*) >= 5`).catch(() => []);
+       AND ip_address IS NOT NULL AND real_ip GROUP BY ip_address HAVING COUNT(*) >= 5`).catch(() => []);
     for (const r of admin) await blockSource({ ip: r.ip, scope: 'total', reason: `${r.n} essais de mot de passe sur l'administration en 1 heure` });
   }
 
@@ -463,7 +467,7 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
     const b = await loadBlocks();
     return {
       name: me.name, email: Boolean(me.email), country: me.country_code, premiumUntil: prem && prem.e ? day(prem.e) : null,
-      blocked: Boolean((req && b.ips.get(req.ip) === 'total') || (req && req.deviceKey && b.devices.get(req.deviceKey))),
+      blocked: Boolean((req && b.ips.get(blockKey(req.ip)) === 'total') || (req && req.deviceKey && b.devices.get(req.deviceKey))),
       payments: pay.map((p) => ({ reference: p.reference, label: p.description, amount: Number(p.amount_usd), status: p.status, date: day(p.created_at) })),
       withdrawals: wd.map((w) => ({ amount: Number(w.amount_usd), status: w.status, date: day(w.created_at),
         holdUntil: w.status === 'en_attente' && w.hold_until && new Date(w.hold_until) > new Date() ? new Date(w.hold_until).toLocaleString('fr-FR', { timeZone: 'Africa/Kinshasa', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : null })),

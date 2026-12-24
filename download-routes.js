@@ -23,6 +23,8 @@ const MARK_VERSION = 1; // à augmenter si l'apparence de la marque change (les 
 const MIGRATIONS = [
   'ALTER TABLE content_items ADD COLUMN IF NOT EXISTS dl_key TEXT',
   'ALTER TABLE content_items ADD COLUMN IF NOT EXISTS dl_mark TEXT',
+  // L'auteur peut interdire le téléchargement de sa publication (au moment de publier, ou plus tard).
+  'ALTER TABLE content_items ADD COLUMN IF NOT EXISTS allow_download BOOLEAN NOT NULL DEFAULT TRUE',
   // Téléchargements SANS la marque achetés (0,50 $ chacun) : un achat = un téléchargement.
   `CREATE TABLE IF NOT EXISTS download_passes (
      id BIGSERIAL PRIMARY KEY,
@@ -58,15 +60,16 @@ function markAss(W, H, seconds, name, still) {
 }
 
 // Copie un fichier du stockage sur le disque du serveur (http/https classiques, suit les redirections).
-function downloadTo(url, file, timeoutMs, hops = 0) {
+function downloadTo(url, file, timeoutMs, hops = 0, maxBytes = 0) {
   return new Promise((resolve, reject) => {
     const lib = url.startsWith('https:') ? https : http;
     const req = lib.get(url, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && hops < 3) {
         res.resume();
-        return resolve(downloadTo(new URL(res.headers.location, url).href, file, timeoutMs, hops + 1));
+        return resolve(downloadTo(new URL(res.headers.location, url).href, file, timeoutMs, hops + 1, maxBytes));
       }
       if (res.statusCode !== 200) { res.resume(); return reject(new Error(`stockage : ${res.statusCode}`)); }
+      if (maxBytes && Number(res.headers['content-length']) > maxBytes) { res.destroy(); return reject(new Error('fichier trop lourd')); }
       const out = fs.createWriteStream(file);
       res.on('error', reject);
       out.on('error', reject);
@@ -78,10 +81,12 @@ function downloadTo(url, file, timeoutMs, hops = 0) {
   });
 }
 
-function run(args, timeoutMs) {
+// nice : priorité basse (15) pour un travail qui ne doit pas ralentir les réponses du serveur.
+function run(args, timeoutMs, nice = 0) {
   return new Promise((resolve) => {
     let err = '', done = false;
     const p = spawn(ffmpegPath(), args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    if (nice) { try { os.setPriority(p.pid, nice); } catch (e) { /* non permis ici */ } }
     const finish = (ok) => { if (done) return; done = true; clearTimeout(t); resolve({ ok, err }); };
     const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch (e) { /* fini */ } finish(false); }, timeoutMs);
     p.stderr.on('data', (c) => { if (err.length < 20000) err += c; });
@@ -97,7 +102,7 @@ async function probe(file) {
   const rot = /rotate\s*:\s*(-?\d+)|rotation of (-?\d+)/.exec(r.err);
   let w = dim ? +dim[1] : 0, h = dim ? +dim[2] : 0;
   if (rot && Math.abs(Number(rot[1] || rot[2])) % 180 === 90) [w, h] = [h, w];
-  return { w, h, seconds: dur ? (+dur[1]) * 3600 + (+dur[2]) * 60 + parseFloat(dur[3]) : 0 };
+  return { w, h, seconds: dur ? (+dur[1]) * 3600 + (+dur[2]) * 60 + parseFloat(dur[3]) : 0, raw: r.err };
 }
 
 function register({ app, db, feedItems, optionalViewerId, createDownloadUrl, uploadThroughServer, buildStorageKey, rateLimit }) {
@@ -171,6 +176,10 @@ function register({ app, db, feedItems, optionalViewerId, createDownloadUrl, upl
       // Mêmes règles que le fil : publication visible pour cette personne, contenu gratuit (ou l'auteur lui-même).
       const [item] = await feedItems(viewerId, null, req.params.id);
       if (!item) return res.status(404).json({ error: 'Publication introuvable.' });
+      // Téléchargement interdit par l'auteur : personne d'autre que lui ne peut l'enregistrer (même en payant).
+      if (item.allow_download === false && item.creator_id !== viewerId) {
+        return res.status(403).json({ code: 'telechargement_interdit', error: 'L\'auteur ne permet pas de télécharger cette publication.' });
+      }
       const free = !item.for_sale && !Number(item.price) && !item.locked;
       if (!free && item.creator_id !== viewerId) return res.status(403).json({ error: 'Seuls les contenus gratuits peuvent être téléchargés.' });
       const row = await db.query(
@@ -217,4 +226,4 @@ function register({ app, db, feedItems, optionalViewerId, createDownloadUrl, upl
   });
 }
 
-module.exports = { register, MIGRATIONS, markAss };
+module.exports = { register, MIGRATIONS, markAss, downloadTo, run, probe };

@@ -24,6 +24,12 @@ const MIGRATIONS = [
 ];
 
 const MAX_DEVICES = 10;
+// Téléphones encore connectés à ce compte ($1).
+const LIVE_DEVICES = `fcm_tokens f JOIN creators c ON c.id = f.creator_id
+       WHERE f.creator_id = $1 AND c.account_status = 'actif' AND (
+         (f.session_id IS NOT NULL AND EXISTS (SELECT 1 FROM user_sessions us WHERE us.id = f.session_id
+            AND us.revoked_at IS NULL AND us.session_version = COALESCE(c.session_version, 0)))
+         OR (f.session_id IS NULL AND f.session_version = COALESCE(c.session_version, 0)))`;
 const OAUTH_URL = () => process.env.FCM_OAUTH_URL || 'https://oauth2.googleapis.com/token'; // tests automatiques seulement
 const FCM_BASE = () => process.env.FCM_BASE_URL || 'https://fcm.googleapis.com';           // tests automatiques seulement
 
@@ -37,7 +43,7 @@ function serviceAccount() {
   } catch (e) { return null; }
 }
 
-function create({ db, getSecret }) {
+function create({ db, getSecret, signSessionToken, tooMany = () => false, pinPass = () => '' }) {
   const sa = serviceAccount();
   if (process.env.FIREBASE_SERVICE_ACCOUNT && !sa) console.error('[Eaji] FIREBASE_SERVICE_ACCOUNT illisible : notifications Android natives désactivées.');
   else if (sa) console.log(`[Eaji] Notifications Android natives (Firebase) actives — projet ${sa.projectId}`);
@@ -65,6 +71,48 @@ function create({ db, getSecret }) {
   // « Ticket » d'un appel : permet de refuser depuis l'écran verrouillé sans ouvrir Eaji (valable pour CET appel seulement).
   const callTicket = (callId, calleeId) =>
     crypto.createHmac('sha256', getSecret()).update(`call-reject:${callId}:${calleeId}`).digest('base64url');
+
+  // « Ticket » de réponse : permet de répondre à UNE personne depuis la notification, sans ouvrir Eaji. Valable 7 jours, pour ce
+  // téléphone seulement ; il ne marche plus si le téléphone est déconnecté de « Mes connexions » ou si le mot de passe change.
+  const sign = (text) => crypto.createHmac('sha256', getSecret()).update(text).digest('base64url');
+  function replyTicket(me, other, deviceId) {
+    const body = Buffer.from(JSON.stringify({ m: me, o: other, d: deviceId, e: Date.now() + 7 * 24 * 3600 * 1000 })).toString('base64url');
+    return `${body}.${sign(`reponse:${body}`)}`;
+  }
+  async function readReplyTicket(ticket) {
+    const [body, sig] = String(ticket || '').split('.');
+    const given = Buffer.from(String(sig || '')), good = Buffer.from(sign(`reponse:${body}`));
+    if (!body || given.length !== good.length || !crypto.timingSafeEqual(given, good)) return null;
+    let t; try { t = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch (e) { return null; }
+    if (!(t.e > Date.now())) return null;
+    const row = await db.query(`SELECT f.session_id, COALESCE(c.session_version, 0) AS v FROM ${LIVE_DEVICES} AND f.id = $2`, [t.m, t.d]);
+    return row ? { me: t.m, other: t.o, sid: row.session_id, v: Number(row.v) } : null;
+  }
+  // Contact du téléphone : ce qui se passe dans « Groupes » y reste, sauf si la personne a choisi de le montrer dans ses notifications.
+  const groupsHidden = (me, other) => db.query(
+    `SELECT 1 FROM phone_contacts pc JOIN creators c ON c.id = pc.owner_id
+     WHERE pc.owner_id = $1 AND pc.contact_id = $2 AND NOT c.groups_notif`, [me, other]);
+  // Placé avant toutes les règles du serveur : la réponse passe ensuite par la route normale des messages, avec les mêmes contrôles
+  // (compte bloqué, liens interdits, groupes protégés, longueur…).
+  async function nativeReply(req, res, next) {
+    const m = req.method === 'POST' && /^\/api\/native\/(reply|read)$/.exec(req.path);
+    if (!m) return next();
+    const t = await readReplyTicket(req.body && req.body.ticket);
+    if (!t) return res.status(403).json({ error: 'Ouvre Eaji pour répondre.' });
+    if (tooMany(`reponse-native:${t.me}`, 90, 10 * 60 * 1000)) return res.status(429).json({ error: 'Trop de messages d\'un coup. Attends quelques minutes.' });
+    // Caché entre-temps (réglage changé) : il faut ouvrir Eaji.
+    if (await groupsHidden(t.me, t.other)) return res.status(423).json({ code: 'pin_requis', what: 'groupes', error: 'Ouvre Eaji pour répondre.' });
+    req.headers.authorization = `Bearer ${signSessionToken(t.me, { v: t.v, sid: t.sid })}`;
+    req.headers['x-eaji-pin'] = pinPass(t.me, t.sid); // la personne a elle-même permis de répondre depuis ses notifications, même groupes protégés
+    if (m[1] === 'reply') {
+      req.url = `/api/messages/${t.other}`;
+      req.body = { text: String(req.body.text || '') };
+      db.query('UPDATE direct_messages SET read_at = now() WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL', [t.me, t.other]).catch(() => {});
+    } else {
+      req.method = 'GET'; req.url = `/api/messages/${t.other}/recent`; // lire marque les messages comme lus
+    }
+    return next();
+  }
 
   // Envoie un message « data » à un téléphone. Renvoie true si Firebase l'a accepté ; oublie les jetons morts.
   async function sendOne(row, data, urgent, ttl) {
@@ -95,12 +143,7 @@ function create({ db, getSecret }) {
 
   // Téléphones (application native) d'un compte actif, encore connectés (pas déconnectés à distance).
   async function devicesOf(creatorId) {
-    return db.all(
-      `SELECT f.id, f.token FROM fcm_tokens f JOIN creators c ON c.id = f.creator_id
-       WHERE f.creator_id = $1 AND c.account_status = 'actif' AND (
-         (f.session_id IS NOT NULL AND EXISTS (SELECT 1 FROM user_sessions us WHERE us.id = f.session_id
-            AND us.revoked_at IS NULL AND us.session_version = COALESCE(c.session_version, 0)))
-         OR (f.session_id IS NULL AND f.session_version = COALESCE(c.session_version, 0)))`, [creatorId]);
+    return db.all(`SELECT f.id, f.token FROM ${LIVE_DEVICES}`, [creatorId]);
   }
 
   // Appelé par push.sendTo() pour chaque notification (mêmes informations que le Web Push).
@@ -126,9 +169,13 @@ function create({ db, getSecret }) {
           }
         }
       }
+      // Message ou appel manqué : « Répondre » directement depuis la notification.
+      const who = ['message', 'appel', 'appel_fin'].includes(kind) && /^dm:([0-9a-f-]{36})$/i.exec(data.link);
+      const reply = who && !(await groupsHidden(creatorId, who[1]));
+      if (reply) data.api = String(process.env.PUBLIC_API_URL || 'https://api.eaji.org').replace(/\/$/, '');
       const life = ttl != null ? Number(ttl) : (urgent ? 60 : 24 * 3600);
       let sent = 0;
-      for (const row of rows) if (await sendOne(row, data, Boolean(urgent), life)) sent++;
+      for (const row of rows) if (await sendOne(row, reply ? { ...data, replyTicket: replyTicket(creatorId, who[1], row.id) } : data, Boolean(urgent), life)) sent++;
       return sent;
     } catch (e) { console.error('[Eaji] Notification Android non envoyée :', e.message); return 0; }
   }
@@ -182,7 +229,7 @@ function create({ db, getSecret }) {
     });
   }
 
-  return { sendTo, callStop, registerRoutes, enabled: () => Boolean(sa) };
+  return { sendTo, callStop, registerRoutes, nativeReply, enabled: () => Boolean(sa) };
 }
 
 module.exports = { create, MIGRATIONS };

@@ -20,6 +20,8 @@ const MIGRATIONS = [
   'ALTER TABLE creators ADD COLUMN IF NOT EXISTS pin_failed INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE creators ADD COLUMN IF NOT EXISTS pin_locked_until TIMESTAMPTZ',
   'ALTER TABLE creators ADD COLUMN IF NOT EXISTS groups_locked BOOLEAN NOT NULL DEFAULT FALSE',
+  // Montrer le nom et le message des contacts dans les notifications (choix de la personne ; non au départ).
+  'ALTER TABLE creators ADD COLUMN IF NOT EXISTS groups_notif BOOLEAN NOT NULL DEFAULT FALSE',
   'ALTER TABLE creators ADD COLUMN IF NOT EXISTS findable_by_phone BOOLEAN NOT NULL DEFAULT TRUE',
   `CREATE TABLE IF NOT EXISTS phone_contacts (
      owner_id UUID NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
@@ -62,7 +64,7 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, decodeSessionToken,
       return d.c === creatorId && (d.s || null) === (sid || null) && d.e > Date.now();
     } catch (e) { return false; }
   }
-  const pinRow = (id) => db.query('SELECT pin_hash, pin_failed, pin_locked_until, groups_locked, findable_by_phone, password_hash FROM creators WHERE id = $1', [id]);
+  const pinRow = (id) => db.query('SELECT pin_hash, pin_failed, pin_locked_until, groups_locked, groups_notif, findable_by_phone, password_hash FROM creators WHERE id = $1', [id]);
   // Le code a-t-il été donné (ou n'existe pas encore) pour cette demande ?
   async function unlocked(req, row) {
     const r = row || await pinRow(req.creatorId);
@@ -98,7 +100,7 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, decodeSessionToken,
     try {
       const p = String(req.path || '');
       const g = /^\/api\/groups\/[0-9a-f-]{36}(\/|$)/i.test(p);
-      const dm = /^\/api\/messages\/([0-9a-f-]{36})$/i.exec(p);
+      const dm = /^\/api\/messages\/([0-9a-f-]{36})(?:\/recent)?$/i.exec(p);
       if (!g && !dm) return next();
       const w = who(req);
       if (!w) return next();
@@ -112,7 +114,7 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, decodeSessionToken,
   // ---------- Code secret ----------
   app.get('/api/pin/status', requireAuth, async (req, res) => {
     const r = await pinRow(req.creatorId);
-    res.json({ hasPin: Boolean(r && r.pin_hash), groupsLocked: Boolean(r && r.groups_locked), findable: !r || r.findable_by_phone !== false,
+    res.json({ hasPin: Boolean(r && r.pin_hash), groupsLocked: Boolean(r && r.groups_locked), groupsNotif: Boolean(r && r.groups_notif), findable: !r || r.findable_by_phone !== false,
       unlocked: await unlocked(req, r), lockedUntil: r && r.pin_locked_until && new Date(r.pin_locked_until) > new Date() ? r.pin_locked_until : null, minutes: PIN_MINUTES });
   });
   const pinLimit = rateLimit('pin', 30, 15 * 60 * 1000, 'Trop d\'essais. Attends quelques minutes.', (req) => req.creatorId || req.ip);
@@ -178,6 +180,13 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, decodeSessionToken,
     if (!on && !(await unlocked(req, r))) return PIN_REQUIRED(res, 'groupes');
     await db.query('UPDATE creators SET groups_locked = $2 WHERE id = $1', [req.creatorId, on]);
     res.json({ groupsLocked: on });
+  });
+  // Montrer (ou non) le nom et le message des contacts dans les notifications, pour répondre directement.
+  app.post('/api/pin/groups-notif', requireAuth, async (req, res) => {
+    const r = await pinRow(req.creatorId), on = req.body.on === true;
+    if (on && r.groups_locked && r.pin_hash && !(await unlocked(req, r))) return PIN_REQUIRED(res, 'groupes');
+    await db.query('UPDATE creators SET groups_notif = $2 WHERE id = $1', [req.creatorId, on]);
+    res.json({ groupsNotif: on });
   });
 
   // ---------- Contacts du téléphone ----------
@@ -247,7 +256,9 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, decodeSessionToken,
   });
 
   async function groupsOpen(req) { const r = await pinRow(req.creatorId); return !r || !r.groups_locked || unlocked(req, r); }
-  return { unlocked, groupsOpen, pinRow, isContact: async (owner, other) => Boolean(await db.query('SELECT 1 FROM phone_contacts WHERE owner_id = $1 AND contact_id = $2', [owner, other])) };
+  // Accès de quelques minutes donné par l'empreinte du téléphone (empreinte-routes.js), comme après le bon code.
+  const grant = (req) => ({ token: makeToken(req.creatorId, req.sessionId), minutes: PIN_MINUTES });
+  return { unlocked, grant, groupsOpen, pinRow, isContact: async (owner, other) => Boolean(await db.query('SELECT 1 FROM phone_contacts WHERE owner_id = $1 AND contact_id = $2', [owner, other])) };
 }
 
 module.exports = { MIGRATIONS, register, WALLET_PATHS, weakPin };
