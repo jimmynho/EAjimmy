@@ -7,7 +7,8 @@
 
 const crypto = require('crypto');
 const { calculateMonthlyPayout } = require('./rate-engine');
-const { dialOf } = require('./world-countries');
+const { dialOf, WORLD } = require('./world-countries');
+const DIALS = [...new Set(Object.values(WORLD).map((c) => String(c[1]).replace(/\D/g, '')))].filter(Boolean).sort((a, b) => b.length - a.length);
 
 const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS notifications (
@@ -88,21 +89,38 @@ function previousPeriod(date = new Date()) {
 }
 
 // Numéro au format international (+243812345678), quelle que soit la façon de l'écrire :
-// 0812 345 678, 812345678, 243812345678, 00243…, +243 812-345-678. null si ce n'est pas un numéro.
+// 0812 345 678, 812345678, 243812345678, 00243…, +243 812-345-678, +243 0812… null si ce n'est pas un numéro.
+// Nombre de chiffres qui doit rester après l'indicatif pour être sûr que c'est bien lui (en Inde ou en Italie, un numéro local peut
+// commencer par les mêmes chiffres que l'indicatif).
+const restMin = (code, twice) => (code.length === 1 || code === '55' ? 10 : ['91', '39', '49', '95'].includes(code) || (twice && code.length === 2) ? 9 : code.length === 4 ? 10 : 8);
 function normalizePhone(raw, countryCode) {
   let num = String(raw || '').trim().replace(/[\s.()\-\/]/g, '');
   if (num.startsWith('00')) num = '+' + num.slice(2);
-  if (!/^\+?\d{6,15}$/.test(num)) return null;
+  if (!/^\+?\d{6,18}$/.test(num)) return null;
   const dial = dialOf(countryCode);
   const d = dial ? dial.slice(1) : null;
-  if (num.startsWith('+')) {
-    // +243 0812… : le 0 du numéro local écrit après l'indicatif est retiré.
-    if (d && num.startsWith('+' + d + '0')) return '+' + d + num.slice(d.length + 1).replace(/^0+/, '');
-    return num;
+  if (!num.startsWith('+')) {
+    if (d && num.startsWith(d) && num.length - d.length >= restMin(d)) num = '+' + num;   // 243812345678
+    else if (d) num = '+' + d + num.replace(/^0+/, '');
+    else return num.replace(/^0+/, '').slice(0, 15);
   }
-  if (d && num.startsWith(d) && num.length >= d.length + 8) return '+' + num;   // 243812345678
-  const local = num.replace(/^0+/, '');
-  return d ? '+' + d + local : num;
+  const digits = num.slice(1), code = d && digits.startsWith(d) ? d : DIALS.find((x) => digits.startsWith(x));
+  if (!code) return digits.length <= 15 ? num : null;
+  let rest = digits.slice(code.length);
+  // Indicatif écrit deux fois (« +243 » déjà affiché, puis 243812… tapé dans la case) : un seul est gardé.
+  if (rest.startsWith(code) && rest.length - code.length >= restMin(code, true)) rest = rest.slice(code.length);
+  rest = rest.replace(/^0+/, ''); // +243 0812… : le 0 du numéro local écrit après l'indicatif est retiré
+  // Caraïbes (+1809, +1876…) : numéro complet tapé après l'indicatif (829 555 1234).
+  if (code.length === 4 && /^1?[2-9]\d{9}$/.test(rest)) return '+1' + rest.slice(-10);
+  return (code + rest).length <= 15 ? '+' + code + rest : null;
+}
+// Numéro à composer (SMS, WhatsApp). Au Congo-Brazzaville, en Côte d'Ivoire et au Bénin, le 0 du début fait partie du numéro même
+// avec l'indicatif (+242 06…, +225 07…, +229 01…) : Eaji ne le garde pas, on le remet ici, sinon rien n'arrive.
+function dialable(num) {
+  const n = String(num || '');
+  if (/^\+242[456]\d{7}$/.test(n) || /^\+225[157]\d{8}$/.test(n) || /^\+2291\d{8}$/.test(n)) return n.slice(0, 4) + '0' + n.slice(4);
+  if (/^\+229[2-9]\d{7}$/.test(n)) return '+22901' + n.slice(4); // ancien numéro du Bénin (8 chiffres)
+  return n || null;
 }
 // Les 9 derniers chiffres (ou moins pour un numéro court) : identiques quelle que soit l'écriture du numéro.
 function phoneTail(raw) {
@@ -123,10 +141,12 @@ async function findAccount(db, identifier, countryCode, { excludeId = null } = {
   const num = raw.replace(/[\s.()\-\/]/g, '').replace(/^00/, '+');
   if (!/^\+?\d{6,15}$/.test(num)) return { creator: null, via: 'telephone' };
   const canon = normalizePhone(num, countryCode);
+  // Indicatif d'un autre pays écrit sans le « + » (242066123456) : essayé aussi.
+  const full = /^[1-9]\d{10,14}$/.test(num) ? normalizePhone('+' + num, countryCode) : null;
   const tail = phoneTail(num);
   const rows = await db.all(
-    `SELECT * FROM creators WHERE (phone = $1 OR phone = $2 OR right(${DIGITS_SQL}, length($3)) = $3)
-       AND ($4::uuid IS NULL OR id <> $4) LIMIT 10`, [canon, num, tail, excludeId]);
+    `SELECT * FROM creators WHERE (phone = $1 OR phone = $2 OR phone = $5 OR right(${DIGITS_SQL}, length($3)) = $3)
+       AND ($4::uuid IS NULL OR id <> $4) LIMIT 10`, [canon, num, tail, excludeId, full]);
   if (rows.length <= 1) return { creator: rows[0] || null, via: 'telephone' };
   // Plusieurs comptes finissent par les mêmes chiffres : le même numéro exact d'abord, puis le pays.
   const digitsOf = (p) => String(p || '').replace(/\D/g, '');
@@ -334,7 +354,8 @@ function register({ app, db, bcrypt, requireAuth, requireAdminPrincipal, require
     const codeSent = { message: "Si un compte existe, un code vient d'être envoyé (regarde aussi les spams). Sans réponse, contacte l'administrateur Eaji.", noCode: false, adminWhatsapp: ADMIN_WHATSAPP };
     const creator = found.creator && found.creator.account_status === 'actif' ? found.creator : null;
     // Ni SMS ni email possibles pour ce compte : la demande part chez l'administrateur.
-    const canEmail = Boolean(creator && creator.email && !byPhone);
+    // Numéro écrit et pas de SMS sur ce serveur : le code part à l'email du compte (sans attendre l'administrateur).
+    const canEmail = Boolean(creator && creator.email && (!byPhone || !sendSms));
     // Même réponse qu'un compte existe ou non (personne ne peut deviner les comptes).
     if (!creator) return res.json(byPhone && !sendSms ? toAdmin : codeSent);
     if (!sendSms && !canEmail) {
@@ -354,6 +375,7 @@ function register({ app, db, bcrypt, requireAuth, requireAdminPrincipal, require
     if (sendSms && creator.phone) delivered = (await sendSms(creator.phone, text).then(() => true, () => false)) || delivered;
     // L'email ou le SMS n'est pas parti : l'administrateur prend le relais.
     if (!delivered) { await askAdmin(creator, identifier); return res.json(toAdmin); }
+    if (byPhone && !sendSms) return res.json({ ...codeSent, message: `Un code vient d'être envoyé à l'email de ton compte (${String(creator.email).replace(/^(.).*(@.*)$/, '$1***$2')}). Regarde aussi dans les spams.` });
     res.json(codeSent);
   });
 
@@ -475,4 +497,4 @@ function register({ app, db, bcrypt, requireAuth, requireAdminPrincipal, require
   return { prepareMonthlyPayouts, previousPeriod };
 }
 
-module.exports = { sealTemp, openTemp, register, MIGRATIONS, makeNotifier, previousPeriod, findAccount, normalizePhone, phoneTail };
+module.exports = { sealTemp, openTemp, register, MIGRATIONS, makeNotifier, previousPeriod, findAccount, normalizePhone, dialable, ADMIN_WHATSAPP, phoneTail };

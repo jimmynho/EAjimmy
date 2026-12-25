@@ -60,6 +60,7 @@ const LABELS = {
   agent_blocage: '🤖 Eajimmy AI : source bloquée automatiquement',
   empreinte_activee: 'Empreinte activée sur un appareil', connexion_empreinte: 'Connexion avec l\'empreinte', empreinte_refusee: 'Empreinte refusée',
   numero_change: 'Numéro de téléphone changé', numero_refuse: 'Changement de numéro refusé',
+  email_change: 'Email du compte changé', inscription_sans_code: 'Inscription finie sans le code (email pas confirmé, retiré)',
   hameconnage: '🎣 Phishing bloqué (demande de mot de passe / code, faux membre de l\'équipe)',
 };
 
@@ -107,7 +108,7 @@ function makeSecurity({ db, notify = async () => {}, notifyAdmins = async () => 
     if (once('locked:' + creatorId, 15 * 60 * 1000)) await log('compte_verrouille', 'critique', { creatorId, ip, device, req, detail: 'Trop de mots de passe faux : connexion bloquée 15 minutes' });
   }
   async function codeFailed({ creatorId, ip, attempts, req }) {
-    await log('code_faux', attempts >= 4 ? 'alerte' : 'info', { creatorId, ip, req, detail: `Code de confirmation faux (essai ${attempts + 1} sur 5)` });
+    await log('code_faux', attempts >= 4 ? 'alerte' : 'info', { creatorId, ip, req, detail: `Code de confirmation faux (essai ${attempts + 1} sur 15)` });
   }
   // Connexion réussie : un appareil ou une adresse jamais vus pour ce compte → le propriétaire est prévenu.
   async function loginSucceeded({ creatorId, ip, device }) {

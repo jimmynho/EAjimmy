@@ -123,9 +123,9 @@ const jsonIn = (t) => { try { const m = String(t || '').match(/\{[\s\S]*\}/); re
 // Chaque sujet : mots-clés (plusieurs langues) et réponse ; « fn » quand la réponse dépend du compte.
 const KB = [
   { id: 'mot_de_passe', k: ['oubli', 'mot de passe', 'password', 'mdp', 'forgot', 'reinitialis', 'perdu', 'lost', 'contrasena', 'senha', 'nenosiri'],
-    a: "Appuie sur « Mot de passe oublié ? ». Dans « Nouveau mot de passe automatique », écris ton nom complet (comme à l'inscription), ton numéro ou ton email, et ta date de naissance, puis « Continuer ». Si tout est correct, choisis où recevoir ton mot de passe provisoire : par email, par SMS, sur WhatsApp, en notification sur ton autre téléphone connecté à Eaji, ou à l'écran (seulement sur un téléphone déjà utilisé avec ton compte). Connecte-toi avec, puis choisis ton propre mot de passe." },
+    a: "Appuie sur « Mot de passe oublié ? » et écris ton numéro ou ton email : un nouveau mot de passe t'est envoyé tout de suite, par email ou par SMS. Écris-le dans la case « Nouveau mot de passe reçu », puis touche « Me connecter » : tu peux le garder ou choisir le tien. Rien reçu ? Touche « Renvoyer », choisis un autre moyen, ou ouvre « Autres solutions »." },
   { id: 'code', k: ['code', 'recu', 'recoi', 'arrive', 'spam', 'otp', 'confirmation', 'verification', 'chiffres', 'receive'],
-    a: "Si tu te connectes avec ton email, le code part par email : regarde aussi dans le dossier « Spam » ou « Courrier indésirable », et attends une minute. Sur un téléphone déjà connecté à ton compte, le code s'affiche à l'écran ; sur un nouvel appareil, il arrive par email ou en notification sur ton autre téléphone connecté à Eaji. Tu peux aussi appuyer sur « Recevoir un nouveau code »." },
+    a: "Regarde tes emails, et aussi les spams : tous les codes reçus depuis 30 minutes marchent, même un ancien. Toujours rien ? Touche « Je ne reçois pas le code » (il apparaît après 15 secondes) : une nouvelle inscription s'ouvre sans code, et un compte déjà ouvert reçoit son code autrement. Sur un téléphone déjà connecté à ton compte, le code s'affiche à l'écran." },
   { id: 'connexion', k: ['connect', 'connexion', 'login', 'entrer', 'incorrect', 'aucun compte', 'introuvable', 'trop de tentatives', 'acceder', 'acces'],
     a: "Pour te connecter : écris ton numéro avec l'indicatif du pays (exemple +243 812 345 678) ou ton email, puis ton mot de passe (attention aux majuscules). Après plusieurs essais ratés, le compte est protégé 15 minutes : attends un peu. Si tu as oublié le mot de passe, utilise « Mot de passe oublié ? »." },
   { id: 'inscription', k: ['creer', 'inscri', 'register', 'sign up', 'nouveau compte', 'ouvrir un compte', 'create'],
@@ -277,6 +277,9 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
       const b = await loadBlocks();
       const ipScope = b.ips.get(blockKey(ip)), devScope = req.deviceKey ? b.devices.get(req.deviceKey) : null;
       if (!ipScope && !devScope) return next();
+      // Blocage « admin » (mots de passe d'administration essayés depuis cette adresse) : seule l'administration est fermée. Une adresse
+      // d'opérateur est partagée par beaucoup de monde : les nouveaux comptes et les connexions normales continuent.
+      if (!devScope && ipScope === 'admin' && !/^\/api\/admin\//.test(req.path)) return next();
       // Adresse bloquée mais téléphone connecté à son compte (réseau partagé) : il continue, sauf si son appareil est bloqué.
       if (!devScope && tok && tok.sub) return next();
       // Blocage « robots » : l'application Eaji d'un vrai téléphone passe ; les programmes non.
@@ -294,7 +297,8 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
        FROM security_events WHERE kind = 'connexion_echouee' AND created_at > now() - interval '15 minutes' AND ip_address IS NOT NULL AND real_ip
        GROUP BY ip_address HAVING COUNT(*) >= 20 OR COUNT(DISTINCT COALESCE(creator_id::text, identifier)) >= 8`).catch(() => []);
     for (const r of logins) {
-      await blockSource({ ip: r.ip, scope: r.fails >= 60 ? 'total' : 'robots',
+      // 150 et plus : aucun opérateur ne fait cela avec de vraies personnes en 15 minutes.
+      await blockSource({ ip: r.ip, scope: r.fails >= 150 ? 'total' : 'robots',
         reason: `${r.fails} mots de passe faux sur ${r.accounts} compte(s) en 15 minutes (vol de comptes)` });
     }
     const codes = await db.all(
@@ -304,7 +308,7 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
     const admin = await db.all(
       `SELECT ip_address AS ip, COUNT(*)::int AS n FROM security_events WHERE kind = 'admin_connexion_echouee' AND created_at > now() - interval '1 hour'
        AND ip_address IS NOT NULL AND real_ip GROUP BY ip_address HAVING COUNT(*) >= 5`).catch(() => []);
-    for (const r of admin) await blockSource({ ip: r.ip, scope: 'total', reason: `${r.n} essais de mot de passe sur l'administration en 1 heure` });
+    for (const r of admin) await blockSource({ ip: r.ip, scope: 'admin', reason: `${r.n} essais de mot de passe sur l'administration en 1 heure` });
   }
 
   // ==================== 3. MODÉRATION ET FAUX COMPTES ====================

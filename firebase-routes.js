@@ -77,10 +77,11 @@ function register({ app, db, rateLimit, normalizePhone, finishLogin, security })
   });
 
   // Peut-on envoyer un SMS Firebase maintenant (Firebase réglé, connexion avec le numéro, limite du jour) ?
-  async function canUse(creator, via) {
+  // half : seulement la première moitié de la limite (inscriptions) : le reste est gardé pour les mots de passe oubliés.
+  async function canUse(creator, via, { half = false } = {}) {
     if (!config() || via !== 'telephone' || !creator.phone) return false;
     const n = await db.query("SELECT COUNT(*)::int AS n FROM firebase_sms_log WHERE created_at > date_trunc('day', now())");
-    return (n ? n.n : 0) < maxPerDay();
+    return (n ? n.n : 0) < (half ? Math.floor(maxPerDay() / 2) : maxPerDay());
   }
   async function noteSent(creatorId) { await db.query('INSERT INTO firebase_sms_log (creator_id) VALUES ($1)', [creatorId]); }
 
@@ -90,8 +91,8 @@ function register({ app, db, rateLimit, normalizePhone, finishLogin, security })
     if (!/^[0-9a-f-]{36}$/i.test(creatorId)) return res.status(401).json({ error: 'Code invalide.' });
     // Il faut une connexion en cours avec le BON mot de passe (demande de moins de 30 minutes).
     const record = await db.query(
-      "SELECT * FROM account_verifications WHERE creator_id = $1 AND verified = FALSE ORDER BY created_at DESC LIMIT 1", [creatorId]);
-    if (!record || record.channel !== 'firebase' || new Date() > new Date(record.expires_at) || Number(record.attempts || 0) >= 5) {
+      "SELECT * FROM account_verifications WHERE creator_id = $1 AND verified = FALSE AND channel = 'firebase' AND expires_at > now() ORDER BY created_at DESC LIMIT 1", [creatorId]);
+    if (!record || Number(record.attempts || 0) >= 10) {
       return res.status(401).json({ code: 'code_expire', error: 'Ce code n\'est plus valable : recommence la connexion.' });
     }
     let t;

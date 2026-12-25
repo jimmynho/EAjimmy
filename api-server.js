@@ -134,6 +134,13 @@ function rateLimit(name, max, windowMs, message, keyFn) {
   };
 }
 
+// Inscription, code et mot de passe oublié : la limite se compte par téléphone (identifiant envoyé par l'application). Celle de
+// l'adresse (perAddress) est beaucoup plus large : les clients d'un même opérateur ne se bloquent plus entre eux.
+function rateLimitPhone(name, max, windowMs, message, perAddress = max * 20) {
+  const phone = rateLimit(`${name}-tel`, max, windowMs, message, (req) => req.deviceKey || `ip:${req.ip}`), ip = rateLimit(name, perAddress, windowMs, message);
+  return (req, res, next) => phone(req, res, () => ip(req, res, next));
+}
+
 // Filet de sécurité : une erreur dans une route (base de données, etc.) renvoie un message
 // propre au lieu de faire planter tout le serveur.
 for (const method of ['get', 'post', 'put', 'patch', 'delete']) {
@@ -385,7 +392,7 @@ async function runStartupMigrations() {
   // format international (+243812…), pour que la connexion et la monétisation les reconnaissent.
   // Jamais si un autre compte a déjà ce numéro.
   try {
-    const rows = (await pool.query("SELECT id, phone, country_code FROM creators WHERE phone !~ '^[+]' OR phone ~ '^[+][0-9]{1,3}0'")).rows;
+    const rows = (await pool.query("SELECT id, phone, country_code FROM creators WHERE phone !~ '^[+]' OR phone ~ '^[+][0-9]{1,3}0' OR phone ~ '^[+]([0-9]{3})\\1[0-9]{8}'")).rows;
     let fixed = 0;
     for (const r of rows) {
       const canon = extrasRoutes.normalizePhone(r.phone, r.country_code);
@@ -551,7 +558,8 @@ async function authenticateAdminToken(req) {
   const data = decodeSessionToken(token); // lève une erreur si invalide/expiré
   if (data.typ !== 'admin') throw new Error('Authentification admin requise.');
   const adminId = data.sub;
-  const admin = await db.query('SELECT * FROM admins WHERE id = $1', [adminId]);
+  // Base de données occupée (redémarrage) : « réessaie », jamais une déconnexion.
+  const admin = await db.query('SELECT * FROM admins WHERE id = $1', [adminId]).catch(() => { throw Object.assign(new Error('Eaji est occupé. Réessaie dans un instant.'), { status: 503 }); });
   if (!admin || admin.status !== 'actif') throw new Error('Administrateur inconnu ou suspendu.');
   // Mot de passe administrateur changé depuis : les anciennes connexions (même volées) ne marchent plus.
   if (Number(data.v || 0) !== Number(admin.token_version || 0)) throw new Error('Connexion expirée : reconnecte-toi.');
@@ -561,7 +569,7 @@ async function authenticateAdminToken(req) {
 // N'importe quel administrateur actif (principal ou secondaire).
 async function requireAdmin(req, res, next) {
   try { const admin = await authenticateAdminToken(req); req.adminId = admin.id; next(); }
-  catch (e) { res.status(401).json({ error: e.message }); }
+  catch (e) { res.status(e.status || 401).json({ error: e.message }); }
 }
 
 async function requireAdminPrincipal(req, res, next) {
@@ -573,7 +581,7 @@ async function requireAdminPrincipal(req, res, next) {
     req.adminId = admin.id;
     next();
   } catch (e) {
-    res.status(401).json({ error: e.message });
+    res.status(e.status || 401).json({ error: e.message });
   }
 }
 
@@ -609,7 +617,7 @@ function requireAdminPermission(permission) {
       req.adminId = admin.id;
       next();
     } catch (e) {
-      res.status(401).json({ error: e.message });
+      res.status(e.status || 401).json({ error: e.message });
     }
   };
 }
@@ -627,9 +635,10 @@ const SESSION_DURATION_MS = 365 * 24 * 60 * 60 * 1000; // un an, renouvelé à c
 function hmac(payload) { return crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url'); }
 
 // typ : 'admin' pour l'administration ; v : version de session (changer de mot de passe déconnecte les autres appareils).
-function signSessionToken(id, { typ = 'creator', v = 0, sid = null, ttl } = {}) {
+function signSessionToken(id, { typ = 'creator', v = 0, sid = null, ttl, since = null } = {}) {
   const body = { sub: id, typ, v, exp: Date.now() + (ttl || SESSION_DURATION_MS) };
   if (sid) body.sid = sid; // appareil (« Mes connexions »)
+  if (since) body.since = since; // administrateur : heure du mot de passe
   const payload = Buffer.from(JSON.stringify(body)).toString('base64url');
   return `${payload}.${hmac(payload)}`;
 }
@@ -659,7 +668,7 @@ connexionGardee.register({ app, db, requireAuth, sign: signSessionToken, session
 // ==================== AUTHENTIFICATION & 2FA ====================
 
 // Inscription : crée le compte, déclenche l'envoi des deux codes de vérification.
-app.post('/api/auth/register', rateLimit('register', 60, 60 * 60 * 1000, "Trop d'inscriptions depuis ce réseau. Réessaie plus tard."), async (req, res) => {
+app.post('/api/auth/register', rateLimitPhone('register', 40, 60 * 60 * 1000, "Trop d'inscriptions depuis ce téléphone. Réessaie dans une heure.", 300), async (req, res) => {
   if (await security.isBlocked(req.ip, req.deviceKey)) {
     await security.log('ip_bloquee', 'alerte', { ip: req.ip, req, detail: 'Inscription refusée : adresse bloquée' });
     return res.status(403).json({ error: 'Accès bloqué pour raisons de sécurité. Contacte l\'équipe Eaji si c\'est une erreur.' });
@@ -688,39 +697,59 @@ app.post('/api/auth/register', rateLimit('register', 60, 60 * 60 * 1000, "Trop d
 
   // Numéro (écrit de n'importe quelle façon) ou email déjà enregistré (personne qui appuie une 2e fois sur
   // « Créer mon compte ») : jamais de blocage, on l'emmène directement vers son code de confirmation.
+  // identifier : ce que la page doit utiliser pour se connecter juste après.
   const byPhone = (await extrasRoutes.findAccount(db, cleanPhone, countryCode)).creator;
-  const byEmail = email ? await db.query('SELECT * FROM creators WHERE lower(email) = $1', [email]) : null;
+  let byEmail = email ? await db.query('SELECT * FROM creators WHERE lower(email) = $1', [email]) : null;
+  // Inscription commencée deux fois (deux comptes jamais ouverts) : l'email va au compte qui a le bon numéro.
+  if (byPhone && byEmail && byPhone.id !== byEmail.id && !byPhone.first_login_at && !byEmail.first_login_at && byPhone.account_status !== 'suspendu') {
+    await db.query('UPDATE creators SET email = NULL WHERE id = $1 AND first_login_at IS NULL', [byEmail.id]);
+    byEmail = null;
+  }
   const existing = [byPhone, byEmail].filter(Boolean).filter((r, i, a) => a.findIndex((x) => x.id === r.id) === i);
   if (existing.length) {
     const same = existing.length === 1 ? existing[0] : null;
-    if (same && await bcrypt.compare(password, same.password_hash)) {
-      return res.json({ creatorId: same.id, existing: true, message: 'Ce compte existe déjà : ton code de confirmation arrive.' });
+    const samePassword = Boolean(same) && await bcrypt.compare(password, same.password_hash);
+    // Son propre compte, déjà ouvert (même numéro, même mot de passe) : on l'emmène vers la connexion.
+    if (samePassword && byPhone && same.first_login_at) {
+      return res.json({ creatorId: same.id, existing: true, identifier: same.phone, message: 'Ce compte existe déjà : ton code de confirmation arrive.' });
     }
-    // Compte jamais confirmé (le code n'a jamais été validé) : on le reprend avec les nouvelles informations.
+    // Compte jamais confirmé (le code n'a jamais été validé) : on le reprend avec les nouvelles informations (numéro ou email corrigé…).
     if (same && !same.first_login_at && same.account_status !== 'suspendu') {
       await db.query(
         `UPDATE creators SET name = $1, email = $2, phone = $3, password_hash = $4, country_code = $5, zone = $6,
            primary_content_type = $7, language = $8, gift_currency = $9, city = $10, session_version = session_version + 1,
            terms_accepted_at = CASE WHEN $11 THEN now() ELSE terms_accepted_at END
          WHERE id = $12`,
-        [String(name).trim(), email, cleanPhone, passwordHash, String(countryCode).toUpperCase(), zone,
+        [String(name).trim(), email, cleanPhone, samePassword ? same.password_hash : passwordHash, String(countryCode).toUpperCase(), zone,
          primaryContentType || 'video_courte', language || 'fr', giftCurrency, city, req.body.acceptTerms === true, same.id]);
       if (birthDate) await db.query('UPDATE creators SET birth_date = $1 WHERE id = $2', [birthDate, same.id]);
-      return res.json({ creatorId: same.id, existing: true, message: 'Ton compte a été mis à jour : ton code de confirmation arrive.' });
+      return res.json({ creatorId: same.id, existing: true, identifier: cleanPhone, message: 'Ton compte a été mis à jour : ton code de confirmation arrive.' });
     }
+    // On dit lequel des deux est déjà pris. Si c'est seulement l'email, le numéro est libre : la page propose de continuer sans cet email.
+    const phoneTaken = Boolean(byPhone && (byPhone.first_login_at || byPhone.account_status === 'suspendu'));
     return res.status(409).json({
       code: 'compte_existe',
-      identifier: same ? (byPhone && same.id === byPhone.id ? same.phone : email) : cleanPhone,
-      error: 'Ce numéro (ou cet email) a déjà un compte confirmé. Connecte-toi avec ton mot de passe, ou appuie sur « Mot de passe oublié ».',
+      champ: phoneTaken ? 'telephone' : 'email',
+      identifier: phoneTaken ? byPhone.phone : email,
+      error: phoneTaken ? 'Ce numéro a déjà un compte. Connecte-toi avec ton mot de passe, ou appuie sur « Mot de passe oublié ».'
+        : 'Cet email a déjà un compte. Connecte-toi avec ton mot de passe, ou appuie sur « Mot de passe oublié ».',
     });
   }
 
-  const creator = await db.query(
-    `INSERT INTO creators (name, email, phone, password_hash, country_code, zone, primary_content_type, language, gift_currency)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, country_code`,
-    [String(name).trim(), email, cleanPhone, passwordHash, String(countryCode).toUpperCase(), zone,
-     primaryContentType || 'video_courte', language || 'fr', giftCurrency]
-  );
+  let creator;
+  try {
+    creator = await db.query(
+      `INSERT INTO creators (name, email, phone, password_hash, country_code, zone, primary_content_type, language, gift_currency)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, country_code`,
+      [String(name).trim(), email, cleanPhone, passwordHash, String(countryCode).toUpperCase(), zone,
+       primaryContentType || 'video_courte', language || 'fr', giftCurrency]
+    );
+  } catch (e) {
+    // Deux demandes en même temps (réseau lent, bouton touché deux fois) : la première vient de créer le compte, on continue avec lui.
+    const mine = e.code === '23505' ? (await extrasRoutes.findAccount(db, cleanPhone, countryCode)).creator : null;
+    if (!mine || !(await bcrypt.compare(password, mine.password_hash))) throw e;
+    return res.json({ creatorId: mine.id, existing: true, identifier: mine.phone, message: 'Compte créé.' });
+  }
   await db.query('UPDATE creators SET city = $1 WHERE id = $2', [city, creator.id]);
   if (birthDate) await db.query('UPDATE creators SET birth_date = $1 WHERE id = $2', [birthDate, creator.id]);
   if (req.body.acceptTerms === true) {
@@ -734,6 +763,7 @@ app.post('/api/auth/register', rateLimit('register', 60, 60 * 60 * 1000, "Trop d
 
   res.status(201).json({
     creatorId: creator.id,
+    identifier: cleanPhone,
     message: 'Compte créé.',
     ...(smsCode ? { devCode: smsCode, devWarning: 'Mode test — aucun SMS réel envoyé. À retirer avant le vrai lancement.' } : {}),
   });
@@ -741,7 +771,7 @@ app.post('/api/auth/register', rateLimit('register', 60, 60 * 60 * 1000, "Trop d
 
 // Vérifie un des deux canaux (sms ou gmail). Le compte est actif
 // seulement quand les deux sont vérifiés.
-app.post('/api/auth/verify', rateLimit('verify', 60, 15 * 60 * 1000), async (req, res) => {
+app.post('/api/auth/verify', rateLimitPhone('verify', 60, 15 * 60 * 1000), async (req, res) => {
   const { creatorId, channel } = req.body;
   const code = String(req.body.code || '');
   if (!/^[0-9a-f-]{36}$/i.test(String(creatorId || ''))) return res.status(400).json({ error: 'Code invalide ou expiré.' });
@@ -760,7 +790,7 @@ app.post('/api/auth/verify', rateLimit('verify', 60, 15 * 60 * 1000), async (req
 });
 
 // Connexion étape 1 : mot de passe. Déclenche l'envoi d'un OTP (2ème facteur).
-app.post('/api/auth/login', rateLimit('login', 300, 15 * 60 * 1000), rateLimit('loginacct', 20, 15 * 60 * 1000, null,
+app.post('/api/auth/login', rateLimitPhone('login', 100, 15 * 60 * 1000), rateLimit('loginacct', 20, 15 * 60 * 1000, null,
   (req) => String((req.body && (req.body.identifier || req.body.email || req.body.phone)) || '').replace(/[\s.()-]/g, '').toLowerCase()), async (req, res) => {
   const { deviceFingerprint } = req.body;
   const ipAddress = req.ip; // vraie adresse (jamais celle envoyée par le téléphone)
@@ -775,26 +805,36 @@ app.post('/api/auth/login', rateLimit('login', 300, 15 * 60 * 1000), rateLimit('
   if (found.ambiguous) return res.status(400).json({ error: "Plusieurs comptes ont ce numéro dans des pays différents : écris-le avec l'indicatif du pays (exemple : +243 812 345 678)." });
   const creator = found.creator;
   const via = found.via;
+  // Mot de passe proposé, envoyé par email ou SMS (« Mot de passe oublié »), encore valable.
+  const isSuggested = async () => {
+    if (!creator || !creator.pending_temp_hash || !creator.pending_temp_until || new Date(creator.pending_temp_until) <= new Date()) return false;
+    // Tapé avec une majuscule, un espace ou sans les tirets (« Kivo 4827 malu ») : accepté aussi.
+    const typed = String(req.body.password || '').trim(), m = /^([a-z]{4})(\d{4})([a-z]{4})$/.exec(typed.toLowerCase().replace(/[^a-z0-9]/g, ''));
+    return await bcrypt.compare(typed, creator.pending_temp_hash) || Boolean(m && await bcrypt.compare(`${m[1]}-${m[2]}-${m[3]}`, creator.pending_temp_hash));
+  };
   // Trop d'essais ratés sur ce compte : pause de 15 minutes (protège contre le vol de mot de passe).
+  // Le mot de passe reçu par email ou SMS passe quand même, et une connexion réussie remet le compteur à zéro.
   if (creator) {
     const fails = await db.query(
-      "SELECT COUNT(*)::int AS n FROM login_attempts WHERE creator_id = $1 AND success = FALSE AND created_at > now() - interval '15 minutes'", [creator.id]);
-    if (fails && fails.n >= 8) {
+      `SELECT COUNT(*)::int AS n FROM login_attempts WHERE creator_id = $1 AND success = FALSE AND created_at > now() - interval '15 minutes'
+         AND created_at > COALESCE((SELECT max(created_at) FROM login_attempts WHERE creator_id = $1 AND success = TRUE), '-infinity')`, [creator.id]);
+    if (fails && fails.n >= 8 && !(await isSuggested())) {
       await security.accountLocked({ creatorId: creator.id, ip: ipAddress, req });
       return res.status(429).json({ error: 'Trop de tentatives sur ce compte. Réessaie dans 15 minutes ou utilise « Mot de passe oublié ».' });
     }
   }
   const password = req.body.password;
 
-  let passwordOk = creator && (await bcrypt.compare(password || '', creator.password_hash));
-  // Mot de passe provisoire envoyé par email ou SMS (« Mot de passe oublié ») : il devient le mot de passe quand il sert.
-  if (!passwordOk && creator && creator.pending_temp_hash && creator.pending_temp_until && new Date(creator.pending_temp_until) > new Date()
-      && await bcrypt.compare(password || '', creator.pending_temp_hash)) {
-    passwordOk = true;
+  let passwordOk = creator && (await bcrypt.compare(password || '', creator.password_hash)), suggested = false;
+  // Mot de passe proposé : il devient le mot de passe quand il sert.
+  // La personne peut le garder ou en choisir un autre ; il n'est plus lisible nulle part.
+  if (!passwordOk && await isSuggested()) {
+    passwordOk = suggested = true;
     const up = await db.query(
-      `UPDATE creators SET password_hash = pending_temp_hash, pending_temp_hash = NULL, pending_temp_until = NULL,
-         must_change_password = TRUE, session_version = session_version + 1 WHERE id = $1 RETURNING session_version`, [creator.id]);
+      `UPDATE creators SET password_hash = pending_temp_hash, pending_temp_hash = NULL, pending_temp_until = NULL, temp_password_enc = NULL,
+         must_change_password = FALSE, session_version = session_version + 1 WHERE id = $1 RETURNING session_version`, [creator.id]);
     if (up) creator.session_version = up.session_version;
+    await db.query("UPDATE password_help_requests SET status = 'traitee', handled_at = now() WHERE creator_id = $1 AND status = 'en_attente'", [creator.id]).catch(() => {});
   }
 
   await logLoginAttempt({ creatorId: creator?.id, ipAddress, deviceFingerprint, success: !!passwordOk });
@@ -813,16 +853,23 @@ app.post('/api/auth/login', rateLimit('login', 300, 15 * 60 * 1000), rateLimit('
   if (creator.account_status && creator.account_status !== 'actif') {
     return res.status(403).json({ error: 'Ce compte est suspendu. Contacte l\'administrateur.' });
   }
+  // Ce mot de passe vient d'arriver dans la boîte mail ou sur le téléphone du propriétaire : c'est déjà la preuve. Pas de deuxième code.
+  if (suggested && req.body.direct === true) return res.json({ creatorId: creator.id, via, direct: true, suggested: true, ...(await finishLogin(creator.id, null, req)) });
 
-  const { code, channel, emailed, smsSent, device, emailTried, firebasePhone } = await sendLoginOtp(creator, via, req, { skipFirebase: req.body.skipFirebase === true });
+  const sent = await sendLoginOtp(creator, via, req, { skipFirebase: req.body.skipFirebase === true });
+  res.json(loginAnswer(creator, via, sent));
+});
+// Réponse envoyée à la page quand un code vient d'être créé. Le « ticket » prouve, pendant 30 minutes, que le bon mot de passe a été tapé.
+function loginAnswer(creator, via, { code, channel, emailed, smsSent, device, emailTried, firebasePhone }) {
   // Un nouveau code à CHAQUE connexion. Il ne s'affiche à l'écran QUE sur un appareil déjà connecté à ce compte
   // (ou, en tout dernier recours, pour un compte sans email, sans SMS et sans aucun autre appareil connecté).
   // Sinon il part par email, par SMS, ou en notification sur l'autre téléphone où le compte est ouvert :
   // connaître le mot de passe ne suffit plus pour entrer dans le compte de quelqu'un.
   const showOnScreen = channel === 'ecran' || (LOGIN_CODE_ON_SCREEN && channel === 'gmail');
   const emailFailed = Boolean(emailTried) && !emailed;
-  res.json({
+  return {
     creatorId: creator.id,
+    ticket: waitTicket(creator, via, channel),
     via,
     channel,
     emailed: !!emailed,
@@ -838,36 +885,87 @@ app.post('/api/auth/login', rateLimit('login', 300, 15 * 60 * 1000), rateLimit('
     emailTo: emailed ? maskEmail(creator.email) : null,
     emailFailed,
     ...(showOnScreen ? { devCode: code } : {}),
-  });
+  };
+}
+// Le mot de passe a été tapé juste : preuve signée, valable 30 minutes, tant que le mot de passe ne change pas.
+const passMark = (c) => crypto.createHash('sha256').update('marque|' + c.password_hash).digest('base64url').slice(0, 12);
+function waitTicket(creator, via, channel) {
+  const body = Buffer.from(JSON.stringify({ id: creator.id, via, ch: channel, m: passMark(creator), exp: Date.now() + LOGIN_CODE_MINUTES * 60000 })).toString('base64url');
+  return `${body}.${hmac('attente|' + body)}`;
+}
+async function readWaitTicket(t) {
+  const [body, sig] = String(t || '').split('.');
+  if (!body || !sig) return null;
+  const a = Buffer.from(hmac('attente|' + body)), b = Buffer.from(sig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  let d; try { d = JSON.parse(Buffer.from(body, 'base64url').toString()); } catch (e) { return null; }
+  if (!(d.exp > Date.now())) return null;
+  const creator = await db.query('SELECT * FROM creators WHERE id = $1', [d.id]);
+  return creator && passMark(creator) === d.m ? { ...d, creator } : null;
+}
+
+// « Je ne reçois pas le code » : personne ne reste bloqué devant cet écran.
+//  - inscription (compte jamais ouvert) : la personne entre tout de suite. Son email, pas confirmé, est retiré : elle le remettra dans Profil.
+//  - compte déjà ouvert, sur un nouveau téléphone : le code repart autrement (SMS, puis notification sur l'autre téléphone).
+app.post('/api/auth/login/aide', rateLimitPhone('codeaide', 30, 15 * 60 * 1000), async (req, res) => {
+  const t = await readWaitTicket(req.body && req.body.ticket);
+  if (!t) return res.status(400).json({ code: 'ticket_expire', error: 'Ta demande a expiré : écris à nouveau ton numéro et ton mot de passe.' });
+  const creator = t.creator;
+  if (await security.isBlocked(req.ip, req.deviceKey)) return res.status(403).json({ error: 'Accès bloqué pour raisons de sécurité. Contacte l\'équipe Eaji si c\'est une erreur.' });
+  if (creator.account_status && creator.account_status !== 'actif') return res.status(403).json({ error: 'Ce compte est suspendu. Contacte l\'administrateur.' });
+  const sentLately = await db.query("SELECT COUNT(*)::int AS n FROM account_verifications WHERE creator_id = $1 AND created_at > now() - interval '15 minutes'", [creator.id]);
+  if (sentLately.n >= 12 && (creator.first_login_at || req.body.encore === true)) {
+    return res.status(429).json({ code: 'trop_envois', error: creator.first_login_at ? 'Beaucoup de codes viennent d\'être envoyés : tous marchent encore. Regarde tes messages, ou réessaie dans 15 minutes.'
+      : 'Beaucoup de codes viennent d\'être envoyés : tous marchent encore. Si rien n\'arrive, touche « Je ne reçois pas le code ».' });
+  }
+  // Même demande, même moyen : un nouveau code (sans retaper le mot de passe).
+  if (req.body.encore === true) return res.json(loginAnswer(creator, t.via, await sendLoginOtp(creator, t.via, req, { skipFirebase: req.body.skipFirebase === true })));
+  if (!creator.first_login_at) {
+    const removed = creator.email ? maskEmail(creator.email) : null;
+    if (removed) await db.query('UPDATE creators SET email = NULL WHERE id = $1 AND first_login_at IS NULL', [creator.id]);
+    await security.log('inscription_sans_code', 'info', { creatorId: creator.id, ip: req.ip, req, detail: `Inscription finie sans le code${removed ? ` (email pas confirmé, retiré : ${removed})` : ''}` }).catch(() => {});
+    return res.json({ creatorId: creator.id, direct: true, emailRemoved: removed, ...(await finishLogin(creator.id, null, req)) });
+  }
+  const sent = await sendLoginOtp(creator, t.via, req, { skipEmail: true, skipFirebase: t.ch === 'firebase' || req.body.skipFirebase === true, never: creator.email ? 'ecran' : null });
+  if (!sent) {
+    return res.json({ channel: 'aucun', error: t.via === 'telephone' ? 'Aucun autre moyen pour ce compte en ce moment. Regarde encore dans tes emails (et les spams), ou touche « Recevoir un nouveau mot de passe ».'
+      : 'Pour recevoir le code par SMS, reviens en arrière et écris ton numéro de téléphone à la place de l\'email.' });
+  }
+  res.json(loginAnswer(creator, t.via, sent));
 });
 
 
 // Connexion étape 2 : validation de l'OTP → émission de la session.
-// Peu importe le canal utilisé (email ou SMS) — on prend le dernier code non vérifié.
-app.post('/api/auth/login/verify-2fa', rateLimit('otp', 300, 15 * 60 * 1000), async (req, res) => {
+// Tous les codes envoyés dans les 30 dernières minutes marchent, pas seulement le dernier : un email lent, ou l'ancien message ouvert
+// à la place du nouveau, ne bloque plus personne. En tout, 15 essais faux au plus en 30 minutes : impossible de deviner.
+const MAX_CODE_TRIES = 15;
+app.post('/api/auth/login/verify-2fa', rateLimitPhone('otp', 100, 15 * 60 * 1000), async (req, res) => {
   const { creatorId } = req.body;
   const code = String(req.body.code || '');
   if (!/^[0-9a-f-]{36}$/i.test(String(creatorId || ''))) return res.status(401).json({ error: 'Code invalide.' });
-  const record = await db.query(
-    "SELECT * FROM account_verifications WHERE creator_id = $1 AND verified = FALSE ORDER BY created_at DESC LIMIT 1",
-    [creatorId]
-  );
-  // Code expiré ou 5 essais ratés : il faut en demander un nouveau (impossible de deviner le code).
-  if (!record || new Date() > new Date(record.expires_at) || Number(record.attempts || 0) >= 5) {
-    return res.status(401).json({ code: 'code_expire', error: 'Ce code n\'est plus valable : un nouveau code arrive.' });
-  }
+  const records = await db.all(
+    'SELECT * FROM account_verifications WHERE creator_id = $1 AND verified = FALSE AND expires_at > now() ORDER BY created_at DESC LIMIT 8', [creatorId]);
+  // Aucun code en cours : il faut en demander un nouveau.
+  if (!records.length) return res.status(401).json({ code: 'code_expire', error: 'Ce code n\'est plus valable : un nouveau code arrive.' });
   const typed = code.replace(/\D/g, '');
   // Compte d'examen Google Play : code fixe accepté pour CE SEUL compte (voir isPlayReviewCode).
-  if (await isPlayReviewCode(creatorId, typed)) return res.json(await finishLogin(creatorId, record.id, req));
-  if (!(await bcrypt.compare(typed, record.code_hash))) {
-    await db.query('UPDATE account_verifications SET attempts = attempts + 1 WHERE id = $1', [record.id]);
-    await security.codeFailed({ creatorId, ip: req.ip, attempts: Number(record.attempts || 0), req });
-    const left = 4 - Number(record.attempts || 0);
-    return res.status(401).json(left > 0
-      ? { code: 'code_faux', attemptsLeft: left, error: `Ce code ne correspond pas. Vérifie les 6 chiffres (essais restants : ${left}).` }
-      : { code: 'code_expire', error: 'Trop d\'essais avec ce code : un nouveau code arrive.' });
+  if (await isPlayReviewCode(creatorId, typed)) return res.json(await finishLogin(creatorId, records[0].id, req));
+  const wrong = await db.query("SELECT COALESCE(SUM(attempts), 0)::int AS n FROM account_verifications WHERE creator_id = $1 AND created_at > now() - interval '30 minutes'", [creatorId]);
+  if (wrong.n >= MAX_CODE_TRIES) {
+    const c = await db.query('SELECT first_login_at FROM creators WHERE id = $1', [creatorId]);
+    return res.status(429).json({ code: 'trop_codes', nouveau: !(c && c.first_login_at), error: c && c.first_login_at ? 'Trop de codes faux. Touche « Recevoir un nouveau mot de passe », ou attends 30 minutes.'
+      : 'Trop de codes faux. Touche « Je ne reçois pas le code » pour continuer.' });
   }
-  res.json(await finishLogin(creatorId, record.id, req));
+  let good = null;
+  if (typed.length === 6) for (const r of records) if (await bcrypt.compare(typed, r.code_hash)) { good = r; break; }
+  if (!good) {
+    const last = records[0];
+    await db.query('UPDATE account_verifications SET attempts = attempts + 1 WHERE id = $1', [last.id]);
+    await security.codeFailed({ creatorId, ip: req.ip, attempts: wrong.n, req });
+    const left = MAX_CODE_TRIES - 1 - wrong.n;
+    return res.status(401).json({ code: 'code_faux', attemptsLeft: left, error: 'Ce code ne correspond pas. Vérifie les 6 chiffres.' });
+  }
+  res.json(await finishLogin(creatorId, good.id, req));
 });
 // Compte d'examen Google Play : les examinateurs de Google ne peuvent pas recevoir le code envoyé par email.
 // Variables (seulement sur Railway / Render) :
@@ -892,7 +990,8 @@ async function isPlayReviewCode(creatorId, typed) {
 }
 // Code accepté (le nôtre, ou celui du SMS Firebase) : la connexion est ouverte.
 async function finishLogin(creatorId, recordId, req) {
-  await db.query('UPDATE account_verifications SET verified = TRUE WHERE id = $1', [recordId]);
+  // Entrée réussie : aucun des codes envoyés avant ne peut plus servir.
+  await db.query('UPDATE account_verifications SET verified = TRUE, attempts = 0 WHERE creator_id = $1 AND (verified = FALSE OR attempts > 0)', [creatorId]);
   await db.query('UPDATE creators SET first_login_at = COALESCE(first_login_at, now()) WHERE id = $1', [creatorId]);
   const c = await db.query('SELECT session_version, must_change_password FROM creators WHERE id = $1', [creatorId]);
   const sid = await sessions.createSession(creatorId, req).catch(() => null);
@@ -900,7 +999,7 @@ async function finishLogin(creatorId, recordId, req) {
   // Connecté avec un mot de passe provisoire de l'administrateur : il doit en choisir un nouveau tout de suite.
   return { token, mustChangePassword: Boolean(c && c.must_change_password) };
 }
-const firebase = firebaseRoutes.register({ app, db, rateLimit, normalizePhone: extrasRoutes.normalizePhone, finishLogin, security });
+const firebase = firebaseRoutes.register({ app, db, rateLimit, normalizePhone: (p, cc) => extrasRoutes.dialable(extrasRoutes.normalizePhone(p, cc)), finishLogin, security });
 empreinteRoutes.register({ app, db, bcrypt, requireAuth, rateLimit, keys: empreinte, sessions, signSessionToken, security, notify,
   trySendEmail: (...a) => trySendEmail(...a), pin, phoneModel: securityRoutes.phoneModel,
   allowedOrigins: new Set(['https://eaji.org', 'https://www.eaji.org', ...(process.env.PUBLIC_SITE_URL ? [new URL(process.env.PUBLIC_SITE_URL).origin] : [])]) });
@@ -922,7 +1021,7 @@ if (SMS_PROVIDER_CONNECTED) {
 
 async function sendSmsReal(toPhone, body) {
   await twilioClient.messages.create({
-    to: toPhone,
+    to: extrasRoutes.dialable(toPhone),
     from: process.env.TWILIO_PHONE_NUMBER,
     body,
   });
@@ -955,7 +1054,7 @@ if (BREVO_CONNECTED) console.log('[Eaji] Emails envoyés via Brevo.');
 else if (GMAIL_CONNECTED) console.warn('[Eaji] Emails via Gmail (SMTP) : Railway le bloque hors offre Pro. Si les codes n\'arrivent pas, ils s\'afficheront à l\'écran.');
 else console.warn('⚠️  Aucun envoi d\'email configuré — les codes s\'affichent à l\'écran.');
 
-// Après un échec d'envoi, on n'essaie plus pendant 10 minutes : le code s'affiche tout de suite.
+// Après un échec du service d'envoi, on n'essaie plus pendant 2 minutes : le code part autrement tout de suite.
 let emailBrokenUntil = 0;
 
 // Gmail (SMTP) : on vérifie dès le démarrage, puis toutes les 10 minutes, si l'envoi est possible.
@@ -988,24 +1087,27 @@ async function sendEmailReal(toEmail, subject, text) {
       }),
       signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) throw new Error(`Brevo ${res.status} : ${(await res.text()).slice(0, 200)}`);
+    if (!res.ok) throw Object.assign(new Error(`Brevo ${res.status} : ${(await res.text()).slice(0, 200)}`), { onlyThis: res.status === 400 });
     return;
   }
   await mailTransporter.sendMail({ from: process.env.GMAIL_USER, to: toEmail, subject, text });
 }
 
 // Envoie un email en attendant au plus 8 secondes. Renvoie true si c'est parti.
-async function trySendEmail(toEmail, subject, text) {
-  if (!EMAIL_PROVIDER_CONNECTED || Date.now() < emailBrokenUntil) return false;
+// force : essayer même juste après une panne (mot de passe oublié : c'est souvent le seul moyen).
+async function trySendEmail(toEmail, subject, text, { force = false } = {}) {
+  if (!EMAIL_PROVIDER_CONNECTED || (!force && Date.now() < emailBrokenUntil)) return false;
   try {
     await Promise.race([
       sendEmailReal(toEmail, subject, text),
       new Promise((_, reject) => setTimeout(() => reject(new Error('délai dépassé')), 6000)),
     ]);
+    emailBrokenUntil = 0; // l'envoi remarche
     return true;
   } catch (e) {
     console.error('[Eaji] Échec envoi email :', e.message);
-    emailBrokenUntil = Date.now() + 10 * 60 * 1000;
+    // Adresse refusée : seulement cet email. Service d'envoi en panne : on n'insiste pas pendant 2 minutes (le code part autrement).
+    if (!e.onlyThis && !(Number(e.responseCode) >= 500 && e.command === 'RCPT TO')) emailBrokenUntil = Date.now() + 2 * 60 * 1000;
     return false;
   }
 }
@@ -1020,7 +1122,8 @@ async function trySendEmail(toEmail, subject, text) {
 //   (toute première connexion juste après l'inscription, sans email : à l'écran, comme avant)
 //   4. en notification sur l'autre appareil où le compte est ouvert (comme WhatsApp ou Google) ;
 //   5. dernier recours (aucun email, aucun SMS, aucun autre appareil) : affiché à l'écran, et le propriétaire est prévenu.
-async function sendLoginOtp(creator, via = 'email', req = null, { skipFirebase = false } = {}) {
+// skipEmail / skipFirebase : moyen déjà essayé, « Je ne reçois pas le code ». never: 'ecran' : jamais à l'écran (renvoie null si rien d'autre).
+async function sendLoginOtp(creator, via = 'email', req = null, { skipFirebase = false, skipEmail = false, never = null } = {}) {
   const code = crypto.randomInt(100000, 999999).toString();
   const codeHash = await bcrypt.hash(code, 10);
   const minutes = `${LOGIN_CODE_MINUTES} minutes`;
@@ -1030,7 +1133,7 @@ async function sendLoginOtp(creator, via = 'email', req = null, { skipFirebase =
   const deviceKey = req && req.deviceKey;
   let emailTried = false;
   if (await sessions.knownDevice(creator.id, deviceKey).catch(() => false)) { await save('sms'); return { code, channel: 'ecran', known: true }; }
-  if (creator.email && EMAIL_PROVIDER_CONNECTED) {
+  if (creator.email && EMAIL_PROVIDER_CONNECTED && !skipEmail) {
     await save('gmail');
     const site = String(process.env.PUBLIC_SITE_URL || 'https://eaji.org').replace(/\/+$/, '');
     const sent = await trySendEmail(creator.email, 'Eaji — ton code de connexion', `Ton code de connexion : ${code} (valable ${LOGIN_CODE_MINUTES} minutes).\n\nSur ton téléphone, touche ce lien pour entrer directement dans Eaji (le code s'écrit tout seul) :\n${site}/index.html?lid=${creator.id}&lc=${code}\n\nNe le donne à personne, même à quelqu'un qui dit être de l'équipe Eaji. Si ce n'est pas toi qui essaies de te connecter, change ton mot de passe.`);
@@ -1038,10 +1141,11 @@ async function sendLoginOtp(creator, via = 'email', req = null, { skipFirebase =
     emailTried = true; // l'email n'est pas parti
   }
   // SMS par Firebase (10 gratuits par jour) : c'est la page qui l'envoie ; le serveur vérifie ensuite le jeton de Google.
-  if (!skipFirebase && await firebase.canUse(creator, via).catch(() => false)) {
+  // Première connexion : la moitié des SMS gratuits au plus, pour en garder aux mots de passe oubliés.
+  if (!skipFirebase && await firebase.canUse(creator, via, { half: !creator.first_login_at }).catch(() => false)) {
     await save('firebase');
     await firebase.noteSent(creator.id).catch(() => {});
-    return { code, channel: 'firebase', firebasePhone: extrasRoutes.normalizePhone(creator.phone, creator.country_code), emailTried };
+    return { code, channel: 'firebase', firebasePhone: extrasRoutes.dialable(extrasRoutes.normalizePhone(creator.phone, creator.country_code)), emailTried };
   }
   if (SMS_PROVIDER_CONNECTED && creator.phone) {
     await save('sms');
@@ -1052,6 +1156,7 @@ async function sendLoginOtp(creator, via = 'email', req = null, { skipFirebase =
   if (!creator.first_login_at) { await save('sms'); return { code, channel: 'ecran', first: true, emailTried }; }
   const where = deviceLabelOf(req);
   const others = await sessions.activeDevices(creator.id).catch(() => []);
+  if (!others.length && never === 'ecran') return null;
   await save('sms');
   if (others.length) {
     await notify(creator.id, 'securite', `🔐 Code de connexion Eaji : ${code} — demandé sur un nouvel appareil (${where}). Ne le donne à personne. Si ce n'est pas toi, change ton mot de passe dans Profil.`, 's-profil',
@@ -2273,9 +2378,9 @@ extrasRoutes.register({
   notifyAdmins, rateLimit, getSecret: () => SESSION_SECRET,
 });
 accessRoutes.register({ app, db, bcrypt, requireAuth, rateLimit, findAccount: extrasRoutes.findAccount, trySendEmail, notify, security,
-  sealTemp: extrasRoutes.sealTemp, getSecret: () => SESSION_SECRET, signSessionToken, sessions, empreinte,
+  sealTemp: extrasRoutes.sealTemp, openTemp: extrasRoutes.openTemp, rateLimitPhone, getSecret: () => SESSION_SECRET, signSessionToken, sessions, empreinte,
   sendSms: SMS_PROVIDER_CONNECTED ? sendSmsReal : null, notifyAdmins,
-  whatsapp, normalizePhone: extrasRoutes.normalizePhone, getFirebase: () => firebase });
+  whatsapp, normalizePhone: extrasRoutes.normalizePhone, dialable: extrasRoutes.dialable, adminWhatsapp: extrasRoutes.ADMIN_WHATSAPP, getFirebase: () => firebase });
 const thumbs = videoThumbs.register({ db, createDownloadUrl, uploadThroughServer, buildStorageKey });
 if (STORAGE_CONNECTED) videoLegere.start({ db, isLeader: leader.isLeader, createDownloadUrl, uploadThroughServer, buildStorageKey,
   firstMs: Number(process.env.EAJI_LEGERES_DEBUT_MS) || undefined, everyMs: Number(process.env.EAJI_LEGERES_TOUTES_MS) || undefined });
@@ -2924,7 +3029,7 @@ app.get('/api/admin/me', async (req, res) => {
     const t = await db.query('SELECT job_title FROM admins WHERE id = $1', [admin.id]);
     res.json({ id: admin.id, name: admin.name, role: admin.role, permissions: perms, jobTitle: (t && t.job_title) || null });
   } catch (e) {
-    res.status(401).json({ error: e.message });
+    res.status(e.status || 401).json({ error: e.message });
   }
 });
 
@@ -2995,7 +3100,7 @@ app.post('/api/admin/auth/change-password', async (req, res) => {
   await db.query('DELETE FROM admin_devices WHERE admin_id = $1', [admin.id]).catch(() => {});
   await adminSecure.rememberAdminDevice(admin.id, req);
   await security.log('admin_mot_de_passe', 'alerte', { detail: `Mot de passe administrateur changé (${admin.name}) : ses autres connexions sont coupées.` }).catch(() => {});
-  res.json({ updated: true, token: signSessionToken(admin.id, { typ: 'admin', v: up.token_version, ttl: adminAuth.PRINCIPAL_TTL_MS }) });
+  res.json({ updated: true, token: adminAuth.adminToken(signSessionToken, { id: admin.id, token_version: up.token_version }, { keep: req.body.keep === true }) });
 });
 // Mot de passe administrateur : 12 caractères au moins, avec des lettres et des chiffres, pas une suite évidente.
 function adminPasswordProblem(p) {
@@ -3330,9 +3435,18 @@ app.post('/api/admin/auth/login/verify-2fa', rateLimit('adminotp', 15, 15 * 60 *
   await db.query('UPDATE admin_verifications SET verified = TRUE WHERE admin_id = $1 AND verified = FALSE', [adminId]);
   await adminSecure.rememberAdminDevice(adminId, req);
   if (byKey) await security.log('admin_cle_secours', 'alerte', { ip: req.ip, detail: 'Connexion de l\'administrateur principal avec la clé de secours.' }).catch(() => {});
-  // Une connexion d'administrateur dure 12 heures au plus.
-  const token = signSessionToken(adminId, { typ: 'admin', v: Number(admin.token_version || 0), ttl: adminAuth.PRINCIPAL_TTL_MS });
-  res.json({ token, adminId, role: admin.role });
+  res.json({ token: adminAuth.adminToken(signSessionToken, admin, { keep: req.body.keep === true }), adminId, role: admin.role });
+});
+// Session administrateur : elle reste ouverte tant qu'on s'en sert (la page demande un jeton neuf), même en fermant et rouvrant la page,
+// et se ferme après 30 minutes sans rien toucher. Le mot de passe est redemandé au plus tard après 12 heures.
+app.post('/api/admin/auth/renew', async (req, res) => {
+  try {
+    const admin = await authenticateAdminToken(req);
+    const data = decodeSessionToken(req.headers.authorization.replace('Bearer ', ''));
+    const since = Number(data.since) || data.exp - adminAuth.PRINCIPAL_TTL_MS; // (jeton d'avant cette mise à jour : 12 heures)
+    if (Date.now() - since > adminAuth.PRINCIPAL_TTL_MS - 60000) return res.status(401).json({ code: 'admin_fin', error: 'Connexion ouverte depuis 12 heures : par sécurité, reconnecte-toi.' });
+    res.json({ token: adminAuth.adminToken(signSessionToken, admin, { keep: true, since }) });
+  } catch (e) { res.status(e.status || 401).json({ error: e.message }); }
 });
 
 // Code d'un administrateur secondaire : par email (enregistré par l'administrateur principal), sinon par SMS.

@@ -233,7 +233,7 @@ function register({ app, db, bcrypt, requireAdminPrincipal, trySendEmail, maskEm
     // Le code envoyé par email pour cette connexion n'est plus utilisable.
     await db.query('UPDATE admin_verifications SET verified = TRUE WHERE admin_id = $1 AND verified = FALSE', [adminId]);
     await rememberAdminDevice(adminId, req);
-    res.json({ token: signSessionToken(adminId, { typ: 'admin', v: Number(admin.token_version || 0), ttl: PRINCIPAL_TTL_MS }), adminId, role: admin.role });
+    res.json({ token: adminToken(signSessionToken, admin, { keep: req.body.keep === true }), adminId, role: admin.role });
   });
 
   async function checkPassword(adminId, password) {
@@ -323,5 +323,12 @@ function register({ app, db, bcrypt, requireAdminPrincipal, trySendEmail, maskEm
 
 // Une connexion d'administrateur (principal ou secondaire) ne dure jamais plus de 12 heures (sécurité), même si la page reste ouverte.
 const PRINCIPAL_TTL_MS = 12 * 60 * 60 * 1000;
+// keep : page qui garde la session et renouvelle le jeton. Elle ferme après 30 minutes sans rien toucher ; ce jeton vit 6 minutes de plus
+// que cela (temps entre deux renouvellements) : retrouvé plus tard sur l'appareil, il ne vaut plus rien.
+const ADMIN_KEEP_MS = 36 * 60 * 1000;
+function adminToken(sign, admin, { keep = false, since = Date.now() } = {}) {
+  const left = since + PRINCIPAL_TTL_MS - Date.now();
+  return sign(admin.id, { typ: 'admin', v: Number(admin.token_version || 0), ttl: Math.max(1000, keep ? Math.min(ADMIN_KEEP_MS, left) : left), since });
+}
 
-module.exports = { MIGRATIONS, register, PRINCIPAL_TTL_MS, cborDecode, parseAuthData, recoveryKey, sameSecret };
+module.exports = { MIGRATIONS, register, PRINCIPAL_TTL_MS, adminToken, cborDecode, parseAuthData, recoveryKey, sameSecret };
