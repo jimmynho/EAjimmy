@@ -128,7 +128,7 @@ setInterval(() => { const now = Date.now(); for (const [k, v] of rateBuckets) if
 function rateLimit(name, max, windowMs, message, keyFn) {
   return (req, res, next) => {
     if (tooMany(`${name}:${keyFn ? keyFn(req) : req.ip}`, max, windowMs)) {
-      return res.status(429).json({ error: message || 'Trop de tentatives. Attends quelques minutes puis réessaie.' });
+      return res.status(429).json({ error: message || 'Petite pause pour protéger ton compte : réessaie dans quelques minutes.' });
     }
     next();
   };
@@ -790,8 +790,8 @@ app.post('/api/auth/verify', rateLimitPhone('verify', 60, 15 * 60 * 1000), async
 });
 
 // Connexion étape 1 : mot de passe. Déclenche l'envoi d'un OTP (2ème facteur).
-app.post('/api/auth/login', rateLimitPhone('login', 100, 15 * 60 * 1000), rateLimit('loginacct', 20, 15 * 60 * 1000, null,
-  (req) => String((req.body && (req.body.identifier || req.body.email || req.body.phone)) || '').replace(/[\s.()-]/g, '').toLowerCase()), async (req, res) => {
+const NEW_PASSWORD_HINT = 'Pour protéger ton compte, reçois un nouveau mot de passe par email ou par SMS : tu entres tout de suite.';
+app.post('/api/auth/login', rateLimitPhone('login', 100, 15 * 60 * 1000, NEW_PASSWORD_HINT), async (req, res) => {
   const { deviceFingerprint } = req.body;
   const ipAddress = req.ip; // vraie adresse (jamais celle envoyée par le téléphone)
   const identifier = String(req.body.identifier || req.body.email || req.body.phone || '');
@@ -812,15 +812,19 @@ app.post('/api/auth/login', rateLimitPhone('login', 100, 15 * 60 * 1000), rateLi
     const typed = String(req.body.password || '').trim(), m = /^([a-z]{4})(\d{4})([a-z]{4})$/.exec(typed.toLowerCase().replace(/[^a-z0-9]/g, ''));
     return await bcrypt.compare(typed, creator.pending_temp_hash) || Boolean(m && await bcrypt.compare(`${m[1]}-${m[2]}-${m[3]}`, creator.pending_temp_hash));
   };
-  // Trop d'essais ratés sur ce compte : pause de 15 minutes (protège contre le vol de mot de passe).
+  // Trop d'essais ratés (15 minutes) : la personne reçoit un nouveau mot de passe au lieu d'attendre (protège contre le vol de mot de passe).
+  // Compté par téléphone : quelqu'un d'autre qui se trompe ne bloque plus le propriétaire. En plus, 30 essais ratés au plus pour tout le
+  // compte, sauf sur un téléphone où il est déjà ouvert : changer de téléphone à chaque essai ne sert à rien.
   // Le mot de passe reçu par email ou SMS passe quand même, et une connexion réussie remet le compteur à zéro.
   if (creator) {
     const fails = await db.query(
-      `SELECT COUNT(*)::int AS n FROM login_attempts WHERE creator_id = $1 AND success = FALSE AND created_at > now() - interval '15 minutes'
-         AND created_at > COALESCE((SELECT max(created_at) FROM login_attempts WHERE creator_id = $1 AND success = TRUE), '-infinity')`, [creator.id]);
-    if (fails && fails.n >= 8 && !(await isSuggested())) {
+      `SELECT COUNT(*)::int AS n, COUNT(*) FILTER (WHERE CASE WHEN $2::text IS NULL THEN device_fingerprint IS NULL AND ip_address = $3 ELSE device_fingerprint = $2 END)::int AS own
+       FROM login_attempts WHERE creator_id = $1 AND success = FALSE AND created_at > now() - interval '15 minutes'
+         AND created_at > COALESCE((SELECT max(created_at) FROM login_attempts WHERE creator_id = $1 AND success = TRUE), '-infinity')`, [creator.id, req.deviceKey || null, ipAddress]);
+    const paused = fails && (fails.own >= 8 || (fails.n >= 30 && !(await sessions.knownDevice(creator.id, req.deviceKey).catch(() => false))));
+    if (paused && !(await isSuggested())) {
       await security.accountLocked({ creatorId: creator.id, ip: ipAddress, req });
-      return res.status(429).json({ error: 'Trop de tentatives sur ce compte. Réessaie dans 15 minutes ou utilise « Mot de passe oublié ».' });
+      return res.status(429).json({ code: 'nouveau_mot_de_passe', error: NEW_PASSWORD_HINT });
     }
   }
   const password = req.body.password;
@@ -837,7 +841,7 @@ app.post('/api/auth/login', rateLimitPhone('login', 100, 15 * 60 * 1000), rateLi
     await db.query("UPDATE password_help_requests SET status = 'traitee', handled_at = now() WHERE creator_id = $1 AND status = 'en_attente'", [creator.id]).catch(() => {});
   }
 
-  await logLoginAttempt({ creatorId: creator?.id, ipAddress, deviceFingerprint, success: !!passwordOk });
+  await logLoginAttempt({ creatorId: creator?.id, ipAddress, deviceFingerprint: passwordOk ? deviceFingerprint : req.deviceKey || null, success: !!passwordOk });
 
   if (!passwordOk) {
     await security.loginFailed({ creatorId: creator?.id, identifier, ip: ipAddress, req });
