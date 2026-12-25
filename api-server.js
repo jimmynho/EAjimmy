@@ -57,6 +57,7 @@ const firebaseRoutes = require('./firebase-routes');
 const empreinteRoutes = require('./empreinte-routes'); // empreinte du téléphone : connexion et code secret
 const appelsRoutes = require('./appels-routes'); // appels : reconnexion automatique, ajouter une personne
 const videoLegere = require('./video-legere'); // vidéos légères pour les données mobiles
+const connexionGardee = require('./connexion-gardee'); // une mise à jour ne déconnecte plus personne
 const accountClose = require('./account-close-routes');
 const whatsapp = require('./whatsapp');
 const creatorTools = require('./creator-tools-routes');
@@ -88,6 +89,8 @@ app.use(require('./compression')); // réponses compressées : moins de mégas
 const jsonSmall = express.json({ limit: '200kb' });
 // Domaines experts d'Eajimmy AI : photos jointes, lues plus loin avec une limite plus grande.
 app.use((req, res, next) => (req.path === '/api/agent/expert' ? next() : jsonSmall(req, res, next)));
+// La connexion d'un téléphone est gardée, même après une mise à jour du serveur ou sur le serveur de secours.
+app.use((req, res, next) => connexions.middleware(req, res, next).catch(next));
 // « Répondre » depuis la notification du téléphone (application Android), sans ouvrir Eaji : devient une demande normale de ce compte.
 app.use((req, res, next) => fcm.nativeReply(req, res, next).catch(next));
 // Liens inconnus bloqués dans tout ce que publient les utilisateurs (anti-virus, anti-arnaque) :
@@ -504,7 +507,7 @@ async function requireAuth(req, res, next) {
     data = decodeSessionToken(token);
     if (data.typ === 'admin') throw new Error('Jeton administrateur.');
   } catch {
-    return res.status(401).json({ error: 'Session invalide ou expirée.' });
+    return res.status(401).json({ code: 'session_finie', error: 'Session invalide ou expirée.' });
   }
   // Appareil déconnecté à distance par le propriétaire (« Mes connexions ») : l'appli s'y déconnecte.
   if (sessions.isRevoked(data.sid)) return res.status(401).json({ code: 'appareil_deconnecte', error: 'Ce compte a été déconnecté de cet appareil.' });
@@ -514,10 +517,12 @@ async function requireAuth(req, res, next) {
   const c = await db.query(
     `SELECT account_status, session_version,
             ($2::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM user_sessions s WHERE s.id = $2::uuid AND s.revoked_at IS NOT NULL)) AS sid_revoked
-     FROM creators WHERE id = $1`, [data.sub, sid]).catch(() => null);
+     FROM creators WHERE id = $1`, [data.sub, sid]).then((r) => r || null, () => undefined);
+  // La base ne répond pas (mise à jour, coupure) : on demande de réessayer. Avant, la personne était déconnectée.
+  if (c === undefined) return res.status(503).set('Retry-After', '2').json({ code: 'occupe', error: 'Eaji est occupé. Réessaie dans un instant.' });
   if (c && c.sid_revoked) return res.status(401).json({ code: 'appareil_deconnecte', error: 'Ce compte a été déconnecté de cet appareil.' });
   if (!c || c.account_status !== 'actif' || Number(c.session_version || 0) !== Number(data.v || 0)) {
-    return res.status(401).json({ error: 'Session invalide ou expirée.' });
+    return res.status(401).json({ code: 'session_finie', error: 'Session invalide ou expirée.' });
   }
   req.creatorId = data.sub;
   req.sessionId = data.sid || null;
@@ -615,17 +620,9 @@ function requireAdminPermission(permission) {
 // Clé secrète des sessions : celle de Railway (SESSION_SECRET) si elle existe ; sinon une clé
 // aléatoire créée une seule fois et gardée dans la base. Plus jamais de clé « par défaut » devinable.
 let SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(48).toString('hex');
-if (!process.env.SESSION_SECRET) {
-  (async () => {
-    try {
-      await pool.query(`CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
-      await pool.query("INSERT INTO app_settings (key, value) VALUES ('session_secret', $1) ON CONFLICT (key) DO NOTHING", [SESSION_SECRET]);
-      const r = await pool.query("SELECT value FROM app_settings WHERE key = 'session_secret'");
-      if (r.rows[0]) SESSION_SECRET = r.rows[0].value;
-    } catch (e) { console.error('[Eaji] Clé de session non enregistrée :', e.message); }
-  })();
-}
-const SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000; // 30 jours
+// Aucune demande n'est traitée avant que cette clé soit lue (connexion-gardee.js).
+const sessionKey = connexionGardee.loadKey({ pool, first: SESSION_SECRET, set: (v) => { SESSION_SECRET = v; } });
+const SESSION_DURATION_MS = 365 * 24 * 60 * 60 * 1000; // un an, renouvelé à chaque jour d'utilisation (/api/auth/renew)
 
 function hmac(payload) { return crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url'); }
 
@@ -655,6 +652,9 @@ function verifySessionToken(token) {
   if (sessions.isRevoked(data.sid)) throw new Error('Appareil déconnecté.');
   return data.sub;
 }
+
+const connexions = connexionGardee.create({ db, key: sessionKey, decode: decodeSessionToken, sign: signSessionToken });
+connexionGardee.register({ app, db, requireAuth, sign: signSessionToken, sessions });
 
 // ==================== AUTHENTIFICATION & 2FA ====================
 
@@ -1736,6 +1736,17 @@ async function feedIds(viewerId, country) {
   rows.forEach((r, i) => { if (i < 50) ids.push(r.id); else if (r.boost && extra < 20) { ids.push(r.id); extra++; } });
   return ids;
 }
+// Vidéos des comptes Premium qui ont le plus de j'aime (visibles par cette personne) : l'application les montre après les publications
+// récentes, avec les publications sponsorisées ; une fois vues, elles disparaissent et reviennent après 2 jours.
+async function popularIds(viewerId, country) {
+  const rows = await db.all(
+    `SELECT c.id FROM (SELECT content_id, COUNT(*)::int AS n FROM content_likes GROUP BY content_id ORDER BY n DESC LIMIT 500) l
+     JOIN content_items c ON c.id = l.content_id JOIN creators cr ON cr.id = c.creator_id
+     WHERE ${FEED_WHERE} AND c.content_type IN ('video_courte', 'video_longue', 'film')
+       AND EXISTS (SELECT 1 FROM premium_subscriptions ps WHERE ps.creator_id = cr.id AND ps.ends_at > now())
+     ORDER BY l.n DESC, c.created_at DESC LIMIT 12`, [country, viewerId]);
+  return rows.map((r) => r.id);
+}
 async function feedItems(viewerId, country, contentId, onlyIds) {
   const items = await db.all(
     `SELECT c.id, c.title, c.content_type, c.created_at, c.visibility_scope,
@@ -1806,7 +1817,10 @@ app.get('/api/feed', async (req, res) => {
   // Publicités ciblées : selon le pays et la ville du profil de la personne connectée (sinon le pays demandé).
   const where = viewerId ? await db.query('SELECT country_code, city FROM creators WHERE id = $1', [viewerId]).catch(() => null) : null;
   const ads = (await money.adsForFeed({ country: (where && where.country_code) || (codes.length === 1 ? codes[0] : null), city: where && where.city }).catch(() => [])).slice(0, viewerPremium ? 1 : 5);
-  res.json({ items, following, ads, viewerPremium });
+  const popular = await popularIds(viewerId, country).catch(() => []);
+  const missing = popular.filter((id) => !items.some((i) => i.id === id && !i.repost)); // trop anciennes pour le fil : ajoutées à part
+  const popularItems = missing.length ? await feedItems(viewerId, country, null, missing).catch(() => []) : [];
+  res.json({ items, following, ads, viewerPremium, popular, popularItems });
 });
 
 // Une seule publication (ouverte depuis un partage dans Messages ou un lien Eaji).

@@ -343,7 +343,7 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, findAccount, trySen
     const c = await db.query('SELECT COALESCE(session_version, 0) AS v FROM creators WHERE id = $1', [req.creatorId]);
     const rows = await db.all(
       `SELECT id, device, ip, created_at, last_used_at FROM user_sessions
-       WHERE creator_id = $1 AND revoked_at IS NULL AND session_version = $2 AND created_at > now() - interval '60 days'
+       WHERE creator_id = $1 AND revoked_at IS NULL AND session_version = $2 AND last_used_at > now() - interval '60 days'
        ORDER BY last_used_at DESC LIMIT 30`, [req.creatorId, c.v]);
     res.json({
       current: req.sessionId || null,
