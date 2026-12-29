@@ -315,6 +315,7 @@ async function runStartupMigrations() {
     ...fcmRoutes.MIGRATIONS,
     // Statuts de l'onglet Messages (status-routes.js).
     ...statusRoutes.MIGRATIONS,
+    ...require('./zando-routes').MIGRATIONS,
     ...engageRoutes.MIGRATIONS,
     ...cyclesRoutes.MIGRATIONS,
     ...advertiseRoutes.MIGRATIONS,
@@ -1996,7 +1997,7 @@ app.get('/api/creators/:id/public', async (req, res) => {
     ? Boolean(await db.query('SELECT 1 FROM follows WHERE follower_id = $1 AND followed_id = $2', [viewerId, creator.id]))
     : false;
   const contents = await db.all(
-    `SELECT id, title, content_type, created_at, duration_seconds, sale_price, creator_id, visibility_scope, storage_url, light_key, media_width, media_height, text_bg, allow_download,
+    `SELECT id, title, content_type, created_at, duration_seconds, sale_price, creator_id, visibility_scope, storage_url, light_key, media_width, media_height, text_bg, allow_download, thumb_key, view_count,
             $4::boolean AS creator_monetized,
             (SELECT COUNT(*) FROM content_likes WHERE content_id = content_items.id) AS like_count,
             (SELECT COUNT(*) FROM content_comments WHERE content_id = content_items.id) AS comment_count
@@ -2037,6 +2038,7 @@ app.get('/api/creators/:id/public', async (req, res) => {
         out.push({ id: c.id, title: c.title, content_type: c.content_type, created_at: c.created_at, visibility_scope: c.visibility_scope,
                    duration_seconds: c.duration_seconds, price: a.price, for_sale: a.forSale, locked: a.locked,
                    like_count: c.like_count, comment_count: c.comment_count, creator_monetized: c.creator_monetized, text_bg: c.text_bg, text_only: c.storage_url === '', allow_download: c.allow_download,
+                   view_count: Number(c.view_count) || 0, thumbUrl: c.thumb_key ? await createDownloadUrl(c.thumb_key).catch(() => null) : null,
                    creator_earns: Boolean(c.creator_monetized && creatorPremium),
                    fileUrl: a.locked ? null : await createDownloadUrl(c.storage_url).catch(() => null),
                    lightUrl: a.locked || !c.light_key ? undefined : await createDownloadUrl(c.light_key).catch(() => null) });
@@ -2359,7 +2361,7 @@ const kyc = kycRoutes.register({ app, db, requireAuth, requireAdminPermission, c
 const cycles = cyclesRoutes.register({ app, db, requireAuth, requireAdminPrincipal, requireAdminPermission, notify, notifyAdmins, isMonetizedCreator, calculateMonthlyPayout });
 const money = moneyRoutes.register({
   app, db, pool, requireAuth, requireAdminPrincipal, optionalViewerId, createDownloadUrl, convertFromUSD, isSupportedCurrency, notify,
-  isIdentityVerified: kyc.isVerified, bcrypt, notifyAdmins, cycles, walletOpen: (req) => pin.unlocked(req),
+  isIdentityVerified: kyc.isVerified, bcrypt, notifyAdmins, cycles, walletOpen: (req) => pin.unlocked(req), rateLimit, isLeader: leader.isLeader,
 });
 supportRoutes.register({ app, db, requireAuth, requireAdminPermission, notify, notifyAdmins, createDownloadUrl,
   agentReply: (threadId, creatorId) => (agentRef ? agentRef.replyInThread(threadId, creatorId) : Promise.resolve()) });
@@ -2374,6 +2376,10 @@ const watch = watchRoutes.register({ app, db, requireAdminPermission, requireAdm
 statusRoutes.register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, notify, STORAGE_CONNECTED, watch });
 const engage = engageRoutes.register({ app, db, requireAuth, requireAdminPrincipal, optionalViewerId, verifySessionToken, signSessionToken, notify, feedItems, security,
   createSession: (id, rq) => sessions.createSession(id, rq).catch(() => null) });
+// 🌐 Zando : vendeurs et livreurs ; recherche dans les messages.
+require('./zando-routes').register({ app, db, pool, requireAuth, requireAdminPermission, createDownloadUrl, isKnownCountry, isBlockedBetween, notify, notifyAdmins, rateLimit,
+  convertFromUSD, isSupportedCurrency, walletOpen: (req) => pin.unlocked(req), transfersEnabled: moneyRoutes.TRANSFERS_ENABLED, watch });
+require('./messages-recherche').register({ app, db, requireAuth, rateLimit, groupsOpen: (req) => pin.groupsOpen(req) });
 push.registerRoutes({ app, requireAuth, requireAdmin });
 fcm.registerRoutes({ app, requireAuth, rateLimit });
 extrasRoutes.register({
@@ -2398,6 +2404,8 @@ const agent = agentRoutes.register({ app, db, security, notify, notifyAdmins, re
 agentRef = agent;
 agentGuard = agent.guard();
 backupRoutes.register({ app, db, pool, bcrypt, requireAdminPrincipal, rateLimit });
+require('./sauvegarde-auto').register({ app, db, pool, bcrypt, requireAdminPrincipal, rateLimit, notifyAdmins, isLeader: leader.isLeader, getSecret: () => SESSION_SECRET,
+  STORAGE_CONNECTED, uploadThroughServer, createDownloadUrl });
 creatorTools.register({ app, db, requireAuth, optionalViewerId, feedItems, rateLimit });
 accountClose.register({ app, db, pool, bcrypt, requireAuth, rateLimit, notify, deleteCreatorAccount, deleteCreatorFiles, isLeader: leader.isLeader });
 const adminSecure = adminAuth.register({ app, db, bcrypt, requireAdminPrincipal, trySendEmail, maskEmail, signSessionToken, security, rateLimit,

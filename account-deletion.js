@@ -9,6 +9,8 @@ const OWN_ADS = '(SELECT id FROM ad_subscriptions WHERE creator_id = $1)';
 const OWN_LIVES = '(SELECT id FROM live_sessions WHERE creator_id = $1)';
 
 const DELETION_STATEMENTS = [
+  // Commandes Zando : la ligne reste pour l'autre personne, sans l'adresse ni les notes de l'acheteur.
+  "UPDATE zando_orders SET dropoff = '—', pickup = NULL, note = NULL WHERE buyer_id = $1",
   `DELETE FROM gifts WHERE from_creator_id = $1 OR to_creator_id = $1
      OR content_id IN ${OWN_CONTENT} OR live_session_id IN ${OWN_LIVES}`,
   `DELETE FROM content_reports WHERE reported_by = $1 OR content_id IN ${OWN_CONTENT}`,

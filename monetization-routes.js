@@ -9,6 +9,7 @@
 const crypto = require('crypto');
 const M = require('./monetization');
 const G = require('./payment-gateways');
+const GP = require('./google-play');
 const { isMonetizedCreator, ZONES, zoneOf } = require('./world-countries');
 
 // SOLDE EAJI : chacun peut déposer de l'argent (2 % de frais) et l'utiliser DANS Eaji
@@ -224,12 +225,17 @@ const MIGRATIONS = [
      payment_id UUID,
      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
      PRIMARY KEY (live_id, viewer_id))`,
+  // 🌐 Zando : achats payés avec le portefeuille, ventes et livraisons versées à la remise.
+  'ALTER TABLE wallet_entries DROP CONSTRAINT IF EXISTS wallet_entries_kind_check',
+  `ALTER TABLE wallet_entries ADD CONSTRAINT wallet_entries_kind_check CHECK (kind IN
+     ('depot','envoi','reception','retrait','remboursement','achat','zando_achat','zando_gain'))`,
+  ...GP.MIGRATIONS,
 ];
 // Nom de ville comparable : sans accents, majuscules ni espaces en trop (« Kinshasa », « kinshasa ») .
 const cityNorm = (v) => String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const AD_SCOPES = ['ville', 'pays', 'continent', 'partout'];
 // Moyens de paiement en ligne réels : seuls ceux-là font entrer de l'argent.
-const ONLINE_METHODS = ['mobile_money', 'paypal', 'cinetpay'];
+const ONLINE_METHODS = ['mobile_money', 'paypal', 'cinetpay', 'google_play'];
 // Formules de l'espace publicitaire (mêmes prix qu'avant, maintenant payées en ligne).
 const AD_SPACE_PLANS = {
   // Essai : le premier mois de la formule Standard à 5 $, une seule fois (compte qui n'a jamais eu d'espace publicitaire).
@@ -258,7 +264,7 @@ function newReference() {
   return ref;
 }
 
-function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalViewerId, createDownloadUrl, convertFromUSD, isSupportedCurrency, notify = async () => {}, isIdentityVerified = async () => true, bcrypt = null, notifyAdmins = async () => {}, cycles = null, walletOpen = async () => true }) {
+function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalViewerId, createDownloadUrl, convertFromUSD, isSupportedCurrency, notify = async () => {}, isIdentityVerified = async () => true, bcrypt = null, notifyAdmins = async () => {}, cycles = null, walletOpen = async () => true, rateLimit = () => (q, r, n) => n(), isLeader = () => true }) {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   // Montant en devise locale (repli en dollars si le taux manque).
@@ -479,7 +485,8 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       }
     }
 
-    if (!onlinePayments()) {
+    const viaGoogle = GP.configured() && /EajiAndroid\//.test(String(req.headers['user-agent'] || '')) && !GP.EXCLUDED.includes(purpose);
+    if (!onlinePayments() && !viaGoogle) {
       const own = purpose === 'depot' ? 0 : Math.max((await earningsOf(req.creatorId)).available, await walletBalance(req.creatorId));
       if (!(own >= amountUsd)) {
         return res.status(503).json({ code: 'paiement_non_active', error: "Le paiement en ligne n'est pas encore activé sur Eaji. Réessaie un peu plus tard." });
@@ -651,6 +658,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       'INSERT INTO revenue_ledger (payment_id, beneficiary, creator_id, source, amount_usd) VALUES ($1, $2, $3, $4, $5)',
       [p.id, beneficiary, creatorId, source, amount]);
     const amount = Number(p.amount_usd);
+    const paid = p.paid_usd === undefined ? amount : Number(p.paid_usd); // payé par l'utilisateur (avant la part de Google)
 
     if (M.PREMIUM_PLANS[p.purpose]) {
       const plan = M.PREMIUM_PLANS[p.purpose];
@@ -736,8 +744,8 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       }
       if (content && creatorPart > 0) {
         const who = await db.query('SELECT name FROM creators WHERE id = $1', [p.payer_id]);
-        const what = { video: 'a payé pour regarder ta vidéo', achat: 'a acheté ton contenu', cadeau: `t'a envoyé un cadeau de ${amount} $`,
-          soutien: `a soutenu ta publication avec ${amount} $` }[p.purpose];
+        const what = { video: 'a payé pour regarder ta vidéo', achat: 'a acheté ton contenu', cadeau: `t'a envoyé un cadeau de ${paid} $`,
+          soutien: `a soutenu ta publication avec ${paid} $` }[p.purpose];
         await notify(content.creator_id, isGiftLike ? 'cadeau' : 'vente', `${p.purpose === 'soutien' ? '💛' : '🎁'} ${who ? who.name : 'Quelqu\'un'} ${what} (+${creatorPart} $ pour toi).`, 's-paiements', { from: p.payer_id });
       }
       await ledger('eaji', null, source + share.tag, eajiPart);
@@ -755,8 +763,8 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       const payer = await db.query('SELECT name FROM creators WHERE id = $1', [p.payer_id]);
       await db.query(
         "INSERT INTO live_events (live_id, author_id, kind, text, amount_usd) VALUES ($1, $2, 'cadeau', $3, $4)",
-        [p.target_id, p.payer_id, `${payer ? payer.name : 'Quelqu\'un'} a envoyé un cadeau de ${amount} $ 🎁`, amount]);
-      await notify(live.creator_id, 'cadeau', `🎁 ${payer ? payer.name : 'Quelqu\'un'} t'a envoyé un cadeau de ${amount} $ pendant ton live (+${split.creator} $ pour toi).`, 's-paiements', { from: p.payer_id });
+        [p.target_id, p.payer_id, `${payer ? payer.name : 'Quelqu\'un'} a envoyé un cadeau de ${paid} $ 🎁`, paid]);
+      await notify(live.creator_id, 'cadeau', `🎁 ${payer ? payer.name : 'Quelqu\'un'} t'a envoyé un cadeau de ${paid} $ pendant ton live (+${split.creator} $ pour toi).`, 's-paiements', { from: p.payer_id });
     } else if (p.purpose === 'sans_marque') {
       // Un téléchargement sans la marque, pour cette publication (tout l'argent revient à Eaji).
       await db.query('INSERT INTO download_passes (payment_id, content_id, payer_id) VALUES ($1, $2, $3) ON CONFLICT (payment_id) DO NOTHING', [p.id, p.target_id, p.payer_id]);
@@ -1443,6 +1451,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       mobileMoney: providers.length ? { providers: providers.map((p) => ({ code: p.code, name: p.name })), dial: G.DIAL[cc], phone: msisdn ? msisdn.slice(G.DIAL[cc].length) : '', suggested: G.guessProvider(cc, msisdn) } : null,
       card: G.paypalConfigured(),
       cinetpay: G.cinetpayConfigured(),
+      googlePlay: GP.configured(),
       earnings: open ? (await earningsOf(creatorId)).available : undefined,
       walletLocked: !open,
       manual: false,
@@ -1465,21 +1474,34 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
   const failureText = (f) => (f && (FAILURES[f.failureCode] || FAILURES.UNSPECIFIED_FAILURE)) || FAILURES.UNSPECIFIED_FAILURE;
 
   // Paiement réellement reçu : on active l'achat (une seule fois, même si pawaPay prévient deux fois).
-  async function finalizePayment(paymentId, proof) {
+  // gp : achat Google Play. { brut } = payé par l'utilisateur, { net } = ce qui reste après la part de Google : c'est ce net qui est partagé.
+  async function finalizePayment(paymentId, proof, gp) {
+    if (gp) await db.query("UPDATE payment_requests SET method = 'google_play', amount_usd = $2, non_reel = $3 WHERE id = $1 AND status IN ('en_attente', 'annule')", [paymentId, gp.brut, Boolean(gp.test)]);
     const done = await db.query(
       `UPDATE payment_requests SET status = 'confirme', confirmed_at = now(), proof = $2, admin_note = 'Paiement en ligne vérifié',
          gateway_status = 'COMPLETED', gateway_failure = NULL
        WHERE id = $1 AND status IN ('en_attente', 'annule') RETURNING *`, [paymentId, proof]);
     if (!done) return false;
-    try { await fulfill(done); }
+    try { await fulfill(gp ? { ...done, amount_usd: gp.net, paid_usd: gp.brut } : done); }
     catch (e) {
       await db.query("UPDATE payment_requests SET status = 'en_attente', confirmed_at = NULL WHERE id = $1", [paymentId]);
       throw e;
     }
     await notify(done.payer_id, 'paiement', `✅ Paiement reçu : ${done.description}.`, 's-paiements');
-    notifyAdmins({ title: `💰 Paiement reçu : ${Number(done.amount_usd).toFixed(2)} $`, body: `${done.description} (${done.method === 'paypal' ? 'carte / PayPal' : done.method === 'cinetpay' ? 'CinetPay' : 'mobile money'})`, link: 'admin:v-finance', kind: 'paiement' });
+    notifyAdmins({ title: `💰 Paiement reçu : ${Number(done.amount_usd).toFixed(2)} $`, body: `${done.description} (${done.method === 'paypal' ? 'carte / PayPal' : done.method === 'cinetpay' ? 'CinetPay' : done.method === 'google_play' ? (gp && gp.test ? 'Google Play — ESSAI, aucun argent réel' : 'Google Play') : 'mobile money'})`, link: 'admin:v-finance', kind: 'paiement' });
     return true;
   }
+
+  // Achat remboursé par Google : l'accès est retiré et l'argent partagé est repris (chez Eaji et chez le créateur).
+  async function reverseGoogle(paymentId) {
+    if (!await db.query("UPDATE payment_requests SET status = 'refuse', admin_note = 'Remboursé par Google Play' WHERE id = $1 AND status = 'confirme' AND method = 'google_play' RETURNING id", [paymentId])) return;
+    await db.query("INSERT INTO revenue_ledger (payment_id, beneficiary, creator_id, source, amount_usd, note) SELECT payment_id, beneficiary, creator_id, source, -amount_usd, 'Remboursé par Google Play' FROM revenue_ledger WHERE payment_id = $1", [paymentId]);
+    for (const t of ['premium_subscriptions', 'montage_subscriptions']) await db.query(`UPDATE ${t} SET ends_at = LEAST(ends_at, now()) WHERE payment_id = $1`, [paymentId]);
+    for (const t of ['content_access', 'live_tickets']) await db.query(`DELETE FROM ${t} WHERE payment_id = $1`, [paymentId]);
+    await db.query('UPDATE ad_subscriptions SET ends_at = LEAST(ends_at, now()) WHERE id IN (SELECT ad_subscription_id FROM ad_payments WHERE payment_id = $1)', [paymentId]);
+    await db.query("UPDATE business_ads SET ends_at = LEAST(ends_at, now()) WHERE id = (SELECT target_id FROM payment_requests WHERE id = $1 AND purpose = 'annonce')", [paymentId]);
+  }
+  GP.register({ app, db, requireAuth, rateLimit, finalize: finalizePayment, reverse: reverseGoogle, notifyAdmins, isLeader });
 
   // Redemande à pawaPay / PayPal le résultat de chaque tentative (jamais sur la parole de l'utilisateur).
   async function settleAttempt(a) {
@@ -1702,11 +1724,14 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       `SELECT
          COALESCE((SELECT SUM(amount_usd) FROM revenue_ledger WHERE beneficiary = 'eaji'), 0)::float AS eaji_total,
          COALESCE((SELECT SUM(l.amount_usd) FROM revenue_ledger l JOIN payment_requests p ON p.id = l.payment_id
-                    WHERE l.beneficiary = 'eaji' AND COALESCE(p.method, 'manuel') NOT IN ('mobile_money', 'paypal', 'cinetpay')), 0)::float AS received_manually,
+                    WHERE l.beneficiary = 'eaji' AND COALESCE(p.method, 'manuel') NOT IN ('mobile_money', 'paypal', 'cinetpay', 'google_play')), 0)::float AS received_manually,
+         -- Google verse directement sur le compte bancaire : cet argent n'est pas à retirer ici.
+         COALESCE((SELECT SUM(l.amount_usd) FROM revenue_ledger l JOIN payment_requests p ON p.id = l.payment_id
+                    WHERE l.beneficiary = 'eaji' AND p.method = 'google_play'), 0)::float AS google,
          COALESCE((SELECT SUM(amount_usd) FROM admin_payouts WHERE status IN ('en_cours', 'a_faire', 'paye')), 0)::float AS withdrawn,
          COALESCE((SELECT SUM(amount_usd) FROM payment_requests WHERE status = 'confirme' AND method IN ('mobile_money', 'paypal', 'cinetpay')), 0)::float AS online_received`);
-    const available = M.round2(t.eaji_total - t.received_manually - t.withdrawn);
-    return { eajiTotal: M.round2(t.eaji_total), receivedManually: M.round2(t.received_manually), withdrawn: M.round2(t.withdrawn),
+    const available = M.round2(t.eaji_total - t.received_manually - t.google - t.withdrawn);
+    return { eajiTotal: M.round2(t.eaji_total), receivedManually: M.round2(t.received_manually), googlePlay: M.round2(t.google), withdrawn: M.round2(t.withdrawn),
       onlineReceived: M.round2(t.online_received), available: Math.max(0, available) };
   }
   // ---------- Argent non réel ----------
@@ -1716,7 +1741,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
   async function findNonRealPayments() {
     const manual = await db.all(
       `SELECT id FROM payment_requests WHERE status = 'confirme' AND NOT non_reel
-         AND COALESCE(method, '') NOT IN ('mobile_money', 'paypal', 'cinetpay') AND COALESCE(proof, '') NOT IN ('solde Eaji', 'gains Eaji')`);
+         AND COALESCE(method, '') NOT IN ('mobile_money', 'paypal', 'cinetpay', 'google_play') AND COALESCE(proof, '') NOT IN ('solde Eaji', 'gains Eaji')`);
     const fake = new Set(manual.map((r) => r.id));
     // Achats payés avec le solde : réels seulement si le solde venait de dépôts réellement payés en ligne.
     const events = await db.all(
@@ -1741,7 +1766,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
          COALESCE((SELECT SUM(amount_usd) FROM revenue_ledger WHERE beneficiary = 'eaji' AND payment_id = ANY($1::uuid[])), 0)::float AS eaji,
          COALESCE((SELECT SUM(amount_usd) FROM revenue_ledger WHERE beneficiary = 'createur' AND payment_id = ANY($1::uuid[])), 0)::float AS createurs,
          COALESCE((SELECT SUM(amount_usd) FROM wallet_entries WHERE payment_id = ANY($1::uuid[])), 0)::float AS soldes,
-         (SELECT COUNT(*)::int FROM payment_requests WHERE status = 'en_attente' AND proof IS NOT NULL AND COALESCE(method, '') NOT IN ('mobile_money', 'paypal', 'cinetpay')) AS declares`,
+         (SELECT COUNT(*)::int FROM payment_requests WHERE status = 'en_attente' AND proof IS NOT NULL AND COALESCE(method, '') NOT IN ('mobile_money', 'paypal', 'cinetpay', 'google_play')) AS declares`,
       [ids]);
     const commissions = await db.all(
       "SELECT currency, SUM(amount)::float AS total, COUNT(*)::int AS n FROM admin_commissions WHERE type = 'ouverture' GROUP BY currency").catch(() => []);
@@ -1771,7 +1796,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
     await archive('ad_payments', 'DELETE FROM ad_payments WHERE payment_id IS NULL RETURNING *', []).catch(() => 0);
     await db.query(
       `UPDATE payment_requests SET status = 'annule', admin_note = 'Paiement déclaré à la main : annulé (seuls les paiements en ligne sont acceptés)'
-       WHERE status = 'en_attente' AND proof IS NOT NULL AND COALESCE(method, '') NOT IN ('mobile_money', 'paypal', 'cinetpay')`);
+       WHERE status = 'en_attente' AND proof IS NOT NULL AND COALESCE(method, '') NOT IN ('mobile_money', 'paypal', 'cinetpay', 'google_play')`);
     res.json({ cleaned: true, removed: before, finance: await financeSummary() });
   });
 
@@ -1898,7 +1923,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
     res.json({ sending: true, message: `Envoi de ${amt.amount} ${amt.currency} au +${msisdn} (${prov.name}) en cours.` });
   });
 
-  return { accessMap, premiumUntil, businessUntil, adsForFeed, MAX_VIDEO_SECONDS: M.MAX_VIDEO_SECONDS };
+  return { accessMap, premiumUntil, businessUntil, adsForFeed, walletBalance, MAX_VIDEO_SECONDS: M.MAX_VIDEO_SECONDS };
 }
 
 module.exports = { register, MIGRATIONS, TRANSFERS_ENABLED };
