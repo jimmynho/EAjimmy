@@ -6,6 +6,8 @@
 
 const MAX_GROUP_MEMBERS = 256;
 const MAX_CALL_PARTICIPANTS = 8;
+const MAX_VIDEO_PARTICIPANTS = 6; // entretien vidéo : chacun envoie son image à tous les autres
+const espaceOf = (v) => (v === 'projets' ? v : null); // les groupes d'entretien n'existent que dans Entrepreneurs
 const MAX_FORWARD_TARGETS = 20;
 
 // Copie gardée 90 jours d'un message modifié ou supprimé : visible seulement par l'administration
@@ -143,7 +145,8 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
     if (!name) return res.status(400).json({ error: 'Donne un nom au groupe.' });
     const members = uuids(req.body.memberIds).filter((id) => id !== req.creatorId).slice(0, MAX_GROUP_MEMBERS - 1);
     if (!members.length) return res.status(400).json({ error: 'Ajoute au moins une personne au groupe.' });
-    const group = await db.query('INSERT INTO chat_groups (name, owner_id) VALUES ($1, $2) RETURNING id', [name, req.creatorId]);
+    const group = await db.query('INSERT INTO chat_groups (name, owner_id, space) VALUES ($1, $2, $3) RETURNING id', [name, req.creatorId, espaceOf(req.body.space)]);
+    const espace = espaceOf(req.body.space);
     await db.query("INSERT INTO chat_group_members (group_id, creator_id, role) VALUES ($1, $2, 'admin')", [group.id, req.creatorId]);
     const me = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
     let added = 0;
@@ -152,10 +155,10 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
       const r = await db.query(
         `INSERT INTO chat_group_members (group_id, creator_id) SELECT $1, id FROM creators WHERE id = $2 AND account_status = 'actif'
          ON CONFLICT DO NOTHING RETURNING creator_id`, [group.id, id]);
-      if (r) { added++; await notify(id, 'groupe', `👥 ${me.name} t'a ajouté(e) au groupe « ${name} ».`, `group:${group.id}`); }
+      if (r) { added++; await notify(id, 'groupe', espace ? `🤝 ${me.name} t'invite à l'entretien « ${name} ».` : `👥 ${me.name} t'a ajouté(e) au groupe « ${name} ».`, `${espace ? 'projetgroup' : 'group'}:${group.id}`); }
     }
     await db.query("INSERT INTO group_messages (group_id, sender_id, text) VALUES ($1, $2, $3)",
-      [group.id, req.creatorId, `${me.name} a créé le groupe « ${name} »`]);
+      [group.id, req.creatorId, espace ? `${me.name} a créé l'entretien « ${name} »` : `${me.name} a créé le groupe « ${name} »`]);
     res.status(201).json({ groupId: group.id, members: added + 1 });
   });
 
@@ -168,9 +171,10 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
        FROM chat_groups g JOIN chat_group_members m ON m.group_id = g.id AND m.creator_id = $1
        LEFT JOIN LATERAL (SELECT text, created_at, file_name, audio_key IS NOT NULL AS audio FROM group_messages
                           WHERE group_id = g.id ORDER BY id DESC LIMIT 1) lm ON TRUE
-       ORDER BY COALESCE(lm.created_at, g.created_at) DESC`, [req.creatorId]);
+       WHERE g.space IS NOT DISTINCT FROM $2
+       ORDER BY COALESCE(lm.created_at, g.created_at) DESC`, [req.creatorId, espaceOf(req.query.space)]);
     // Groupes protégés par le code secret : pas d'aperçu des messages tant qu'ils ne sont pas ouverts.
-    const open = await groupsOpen(req);
+    const open = espaceOf(req.query.space) ? true : await groupsOpen(req);
     if (!open) for (const g of groups) { if (g.last_text || g.last_file || g.last_audio) g.last_text = '🔒'; g.last_file = null; g.last_audio = false; }
     res.json({ groups, locked: !open });
   });
@@ -178,7 +182,7 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
   app.get('/api/groups/:id', requireAuth, checkId, async (req, res) => {
     const me = await membership(req.params.id, req.creatorId);
     if (!me) return res.status(404).json({ error: 'Groupe introuvable.' });
-    const group = await db.query('SELECT id, name, owner_id, created_at FROM chat_groups WHERE id = $1', [req.params.id]);
+    const group = await db.query('SELECT id, name, owner_id, space, created_at FROM chat_groups WHERE id = $1', [req.params.id]);
     const members = await db.all(
       `SELECT cr.id, cr.name, cr.photo_url, m.role FROM chat_group_members m JOIN creators cr ON cr.id = m.creator_id
        WHERE m.group_id = $1 ORDER BY m.role, cr.name`, [req.params.id]);
@@ -189,7 +193,7 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
   app.post('/api/groups/:id/members', requireAuth, checkId, async (req, res) => {
     const me = await membership(req.params.id, req.creatorId);
     if (!me || me.role !== 'admin') return res.status(403).json({ error: "Seul l'administrateur du groupe peut ajouter des membres." });
-    const group = await db.query('SELECT name FROM chat_groups WHERE id = $1', [req.params.id]);
+    const group = await db.query('SELECT name, space FROM chat_groups WHERE id = $1', [req.params.id]);
     const count = await db.query('SELECT COUNT(*)::int AS n FROM chat_group_members WHERE group_id = $1', [req.params.id]);
     const adder = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
     let added = 0;
@@ -203,7 +207,7 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
         added++;
         const who = await db.query('SELECT name FROM creators WHERE id = $1', [id]);
         await db.query('INSERT INTO group_messages (group_id, sender_id, text) VALUES ($1, $2, $3)', [req.params.id, req.creatorId, `${adder.name} a ajouté ${who.name}`]);
-        await notify(id, 'groupe', `👥 ${adder.name} t'a ajouté(e) au groupe « ${group.name} ».`, `group:${req.params.id}`);
+        await notify(id, 'groupe', group.space ? `🤝 ${adder.name} t'invite à l'entretien « ${group.name} ».` : `👥 ${adder.name} t'a ajouté(e) au groupe « ${group.name} ».`, `${group.space ? 'projetgroup' : 'group'}:${req.params.id}`);
       }
     }
     res.json({ added });
@@ -258,12 +262,12 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
       [req.params.id, req.creatorId, audioKey ? '🎤 Message vocal' : text, audioKey,
        att.file?.key || null, att.file?.name || null, att.file?.mime || null, att.file?.size || null]);
     // Chaque membre est prévenu sur son téléphone (sans remplir la cloche à chaque message).
-    const info = await db.query('SELECT g.name, cr.name AS sender FROM chat_groups g, creators cr WHERE g.id = $1 AND cr.id = $2', [req.params.id, req.creatorId]);
+    const info = await db.query('SELECT g.name, g.space, cr.name AS sender FROM chat_groups g, creators cr WHERE g.id = $1 AND cr.id = $2', [req.params.id, req.creatorId]);
     if (info) {
       const preview = audioKey ? '🎤 Message vocal' : att.file ? `📎 ${String(att.file.mime || '').startsWith('image/') ? 'Photo' : att.file.name}` : text.slice(0, 140);
       db.all('SELECT creator_id FROM chat_group_members WHERE group_id = $1 AND creator_id <> $2', [req.params.id, req.creatorId])
-        .then((rows) => Promise.all(rows.map((r) => notify(r.creator_id, 'message', '', `group:${req.params.id}`,
-          { inApp: false, title: `👥 ${info.name}`, body: `${info.sender} : ${preview}` })))).catch(() => {});
+        .then((rows) => Promise.all(rows.map((r) => notify(r.creator_id, 'message', '', `${info.space ? 'projetgroup' : 'group'}:${req.params.id}`,
+          { inApp: false, title: `${info.space ? '🤝' : '👥'} ${info.name}`, body: `${info.sender} : ${preview}` })))).catch(() => {});
     }
     res.status(201).json({ messageId: m.id });
   });
@@ -342,14 +346,17 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
          AND c.created_at < now() - interval '20 seconds'
          AND NOT EXISTS (SELECT 1 FROM group_call_members m WHERE m.call_id = c.id AND m.left_at IS NULL
                          AND m.last_seen > now() - interval '20 seconds')`, [req.params.id]);
-    let call = await db.query("SELECT id FROM group_calls WHERE group_id = $1 AND status = 'en_cours' ORDER BY created_at DESC LIMIT 1", [req.params.id]);
+    // Entretien vidéo : seulement dans l'espace Entrepreneurs. Un entretien commencé garde sa forme pour tout le monde.
+    const g0 = await db.query('SELECT space FROM chat_groups WHERE id = $1', [req.params.id]), kind = g0 && g0.space && req.body && req.body.kind === 'video' ? 'video' : 'audio';
+    let call = await db.query("SELECT id, kind FROM group_calls WHERE group_id = $1 AND status = 'en_cours' ORDER BY created_at DESC LIMIT 1", [req.params.id]);
     let started = false;
     if (!call) {
-      call = await db.query('INSERT INTO group_calls (group_id, started_by) VALUES ($1, $2) RETURNING id', [req.params.id, req.creatorId]);
+      call = await db.query('INSERT INTO group_calls (group_id, started_by, kind) VALUES ($1, $2, $3) RETURNING id, kind', [req.params.id, req.creatorId, kind]);
       started = true;
     }
     const present = await db.query(`SELECT COUNT(*)::int AS n FROM group_call_members WHERE call_id = $1 AND creator_id <> $2 AND ${fresh}`, [call.id, req.creatorId]);
-    if (present.n >= MAX_CALL_PARTICIPANTS) return res.status(429).json({ error: `Appel complet (${MAX_CALL_PARTICIPANTS} personnes au maximum).` });
+    const most = call.kind === 'video' ? MAX_VIDEO_PARTICIPANTS : MAX_CALL_PARTICIPANTS;
+    if (present.n >= most) return res.status(429).json({ error: `Appel complet (${most} personnes au maximum).` });
     await db.query(
       `INSERT INTO group_call_members (call_id, creator_id) VALUES ($1, $2)
        ON CONFLICT (call_id, creator_id) DO UPDATE SET joined_at = now(), last_seen = now(), left_at = NULL`, [call.id, req.creatorId]);
@@ -362,10 +369,10 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
       const g = await db.query('SELECT name FROM chat_groups WHERE id = $1', [req.params.id]);
       const me = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
       const members = await db.all('SELECT creator_id FROM chat_group_members WHERE group_id = $1 AND creator_id <> $2', [req.params.id, req.creatorId]);
-      for (const m of members) await notify(m.creator_id, 'appel', `📞 ${me.name} lance un appel vocal dans « ${g.name} ». Touche pour rejoindre.`, `group:${req.params.id}`);
-      await db.query('INSERT INTO group_messages (group_id, sender_id, text) VALUES ($1, $2, $3)', [req.params.id, req.creatorId, '📞 Appel vocal de groupe lancé']);
+      for (const m of members) await notify(m.creator_id, 'appel', call.kind === 'video' ? `📹 ${me.name} t'attend dans l'entretien vidéo « ${g.name} ». Touche pour entrer.` : `📞 ${me.name} lance un appel vocal dans « ${g.name} ». Touche pour rejoindre.`, `${g0.space ? 'projetgroup' : 'group'}:${req.params.id}`);
+      await db.query('INSERT INTO group_messages (group_id, sender_id, text) VALUES ($1, $2, $3)', [req.params.id, req.creatorId, call.kind === 'video' ? '📹 Entretien vidéo commencé' : '📞 Appel vocal de groupe lancé']);
     }
-    res.json({ callId: call.id, started, others });
+    res.json({ callId: call.id, started, others, kind: call.kind });
   });
 
   async function inCall(callId, creatorId) {

@@ -234,10 +234,10 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, decodeSessionToken,
     const rows = await db.all(
       `SELECT cr.id, cr.name, cr.photo_url, cr.last_seen_at, lm.text AS last_text, lm.file_name AS last_file, lm.audio AS last_audio, lm.created_at AS last_at,
               lm.mine AS last_mine,
-              (SELECT COUNT(*)::int FROM direct_messages d WHERE d.sender_id = cr.id AND d.recipient_id = $1 AND d.read_at IS NULL) AS unread
+              (SELECT COUNT(*)::int FROM direct_messages d WHERE d.sender_id = cr.id AND d.recipient_id = $1 AND d.read_at IS NULL AND d.space IS NULL) AS unread
        FROM phone_contacts pc JOIN creators cr ON cr.id = pc.contact_id AND cr.account_status = 'actif'
        LEFT JOIN LATERAL (SELECT CASE WHEN deleted_at IS NOT NULL THEN '🚫 Message supprimé' ELSE text END AS text, file_name, audio_key IS NOT NULL AS audio, created_at, sender_id = $1 AS mine
-                          FROM direct_messages WHERE (sender_id = $1 AND recipient_id = cr.id) OR (sender_id = cr.id AND recipient_id = $1)
+                          FROM direct_messages WHERE ((sender_id = $1 AND recipient_id = cr.id) OR (sender_id = cr.id AND recipient_id = $1)) AND space IS NULL
                           ORDER BY created_at DESC LIMIT 1) lm ON TRUE
        WHERE pc.owner_id = $1
          AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = cr.id AND b.blocked_id = $1) OR (b.blocker_id = $1 AND b.blocked_id = cr.id))

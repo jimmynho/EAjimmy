@@ -107,7 +107,7 @@ function create({ db, getSecret, signSessionToken, tooMany = () => false, pinPas
     if (m[1] === 'reply') {
       req.url = `/api/messages/${t.other}`;
       req.body = { text: String(req.body.text || '') };
-      db.query('UPDATE direct_messages SET read_at = now() WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL', [t.me, t.other]).catch(() => {});
+      db.query('UPDATE direct_messages SET read_at = now() WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL AND space IS NULL', [t.me, t.other]).catch(() => {});
     } else {
       req.method = 'GET'; req.url = `/api/messages/${t.other}/recent`; // lire marque les messages comme lus
     }

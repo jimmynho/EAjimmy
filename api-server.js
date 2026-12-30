@@ -25,6 +25,8 @@ const { calculateOpeningCommission, calculateWithdrawalCommission, buildCommissi
 const { validateFileSize, isLiveEligible, LIVE_SUBSCRIBER_THRESHOLD } = require('./content-limits');
 const { STORAGE_CONNECTED, buildStorageKey, createUploadUrl, createDownloadUrl, uploadThroughServer, tryEnableBrowserUploads, deleteCreatorFiles } = require('./storage');
 const { deleteCreatorAccount } = require('./account-deletion');
+const projetsRoutes = require('./projets-routes');
+const promoRoutes = require('./promo-routes');
 const moneyRoutes = require('./monetization-routes');
 const liveRoutes = require('./live-routes');
 const supportRoutes = require('./support-routes');
@@ -316,6 +318,8 @@ async function runStartupMigrations() {
     // Statuts de l'onglet Messages (status-routes.js).
     ...statusRoutes.MIGRATIONS,
     ...require('./zando-routes').MIGRATIONS,
+    ...projetsRoutes.MIGRATIONS,
+    ...promoRoutes.MIGRATIONS,
     ...engageRoutes.MIGRATIONS,
     ...cyclesRoutes.MIGRATIONS,
     ...advertiseRoutes.MIGRATIONS,
@@ -2377,8 +2381,14 @@ statusRoutes.register({ app, db, requireAuth, createDownloadUrl, isBlockedBetwee
 const engage = engageRoutes.register({ app, db, requireAuth, requireAdminPrincipal, optionalViewerId, verifySessionToken, signSessionToken, notify, feedItems, security,
   createSession: (id, rq) => sessions.createSession(id, rq).catch(() => null) });
 // 🌐 Zando : vendeurs et livreurs ; recherche dans les messages.
-require('./zando-routes').register({ app, db, pool, requireAuth, requireAdminPermission, createDownloadUrl, isKnownCountry, isBlockedBetween, notify, notifyAdmins, rateLimit,
+const promo = promoRoutes.create({ db });
+require('./zando-routes').register({ app, db, pool, promo, requireAuth, requireAdminPermission, createDownloadUrl, isKnownCountry, isBlockedBetween, notify, notifyAdmins, rateLimit,
   convertFromUSD, isSupportedCurrency, walletOpen: (req) => pin.unlocked(req), transfersEnabled: moneyRoutes.TRANSFERS_ENABLED, watch });
+// 🤝 Entrepreneurs : porteurs de projet et bailleurs.
+projetsRoutes.register({ app, db, pool, requireAuth, requireAdminPermission, createDownloadUrl, isKnownCountry, isBlockedBetween, notify, notifyAdmins, rateLimit,
+  convertFromUSD, isSupportedCurrency, walletOpen: (req) => pin.unlocked(req), transfersEnabled: moneyRoutes.TRANSFERS_ENABLED, watch, promo });
+// 🚀 Sponsoriser un article, un projet ou une cagnotte (budget à part).
+promoRoutes.register({ app, db, promo, requireAuth, requireAdminPrincipal, isKnownCountry, notify, rateLimit, googlePrices: require('./google-play').PRICES });
 require('./messages-recherche').register({ app, db, requireAuth, rateLimit, groupsOpen: (req) => pin.groupsOpen(req) });
 push.registerRoutes({ app, requireAuth, requireAdmin });
 fcm.registerRoutes({ app, requireAuth, rateLimit });
@@ -2673,8 +2683,8 @@ app.post('/api/calls', requireAuth, async (req, res) => {
     "UPDATE calls SET status = 'missed', updated_at = now() WHERE status = 'ringing' AND created_at < now() - interval '60 seconds'"
   );
   const call = await db.query(
-    'INSERT INTO calls (caller_id, callee_id, kind, offer_sdp) VALUES ($1, $2, $3, $4) RETURNING id',
-    [req.creatorId, calleeId, kind, String(offer)]
+    'INSERT INTO calls (caller_id, callee_id, kind, offer_sdp, space) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+    [req.creatorId, calleeId, kind, String(offer), projetsRoutes.espaceOf(req.body.space)]
   );
   const caller = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
   push.sendTo(calleeId, { kind: 'appel', urgent: true, ttl: 60, tag: `call:${call.id}`, link: `dm:${req.creatorId}`,
@@ -2703,7 +2713,7 @@ app.get('/api/calls/incoming', requireAuth, async (req, res) => {
 // ?space=groups : seulement les appels avec les contacts du téléphone (affichés dans « 👥 Groupes », code secret si protégés) ;
 // sinon : tous les autres appels (partie « 📞 Appels »). Les appels avec les contacts ne sortent jamais de Groupes.
 app.get('/api/calls/history', requireAuth, async (req, res) => {
-  const groupsSpace = req.query.space === 'groups';
+  const groupsSpace = req.query.space === 'groups', space = projetsRoutes.espaceOf(req.query.space);
   if (groupsSpace && !(await pin.groupsOpen(req))) {
     return res.status(423).json({ code: 'pin_requis', what: 'groupes', error: 'Tes groupes sont protégés : entre ton code secret.' });
   }
@@ -2711,9 +2721,9 @@ app.get('/api/calls/history', requireAuth, async (req, res) => {
     `SELECT c.id, c.kind, c.status, c.created_at, c.answered_at, c.ended_at, c.caller_id = $1 AS outgoing,
             o.id AS other_id, o.name AS other_name, o.photo_url AS other_photo
      FROM calls c JOIN creators o ON o.id = CASE WHEN c.caller_id = $1 THEN c.callee_id ELSE c.caller_id END
-     WHERE (c.caller_id = $1 OR c.callee_id = $1) AND c.created_at > now() - interval '90 days'
-       AND EXISTS (SELECT 1 FROM phone_contacts pc WHERE pc.owner_id = $1 AND pc.contact_id = o.id) = $2
-     ORDER BY c.created_at DESC LIMIT 100`, [req.creatorId, groupsSpace]);
+     WHERE (c.caller_id = $1 OR c.callee_id = $1) AND c.created_at > now() - interval '90 days' AND c.space IS NOT DISTINCT FROM $3
+       AND ($3::text IS NOT NULL OR EXISTS (SELECT 1 FROM phone_contacts pc WHERE pc.owner_id = $1 AND pc.contact_id = o.id) = $2)
+     ORDER BY c.created_at DESC LIMIT 100`, [req.creatorId, groupsSpace, space]);
   const calls = [];
   for (const r of rows) {
     const ringingOld = r.status === 'ringing' && Date.now() - new Date(r.created_at).getTime() > 60000;
@@ -2777,13 +2787,13 @@ app.post('/api/calls/:id/reject', requireAuth, async (req, res) => {
 
 app.post('/api/calls/:id/end', requireAuth, async (req, res) => {
   const ended = await db.query(
-    "UPDATE calls SET status = CASE WHEN status = 'ringing' THEN 'missed' ELSE 'ended' END, ended_at = now(), updated_at = now() WHERE id = $1 AND (caller_id = $2 OR callee_id = $2) AND status IN ('ringing', 'accepted') RETURNING id, status, caller_id, callee_id",
+    "UPDATE calls SET status = CASE WHEN status = 'ringing' THEN 'missed' ELSE 'ended' END, ended_at = now(), updated_at = now() WHERE id = $1 AND (caller_id = $2 OR callee_id = $2) AND status IN ('ringing', 'accepted') RETURNING id, status, caller_id, callee_id, space",
     [req.params.id, req.creatorId]
   );
   // L'appelant a raccroché avant la réponse : le téléphone de l'appelé arrête de sonner (« Appel manqué »).
   if (ended && ended.status === 'missed' && ended.caller_id === req.creatorId) {
     db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]).then((c) =>
-      push.sendTo(ended.callee_id, { kind: 'appel_fin', urgent: true, ttl: 60, tag: `call:${ended.id}`, link: `dm:${req.creatorId}`,
+      push.sendTo(ended.callee_id, { kind: 'appel_fin', urgent: true, ttl: 60, tag: `call:${ended.id}`, link: `${{ zando: 'zandodm', projets: 'projetdm' }[ended.space] || 'dm'}:${req.creatorId}`,
         title: '📞 Appel manqué', body: `${c ? c.name : 'Quelqu\'un'} a essayé de t'appeler.` })).catch(() => {});
   }
   res.json({ ended: true });
@@ -2800,15 +2810,16 @@ app.get('/api/calls-missed', requireAuth, async (req, res) => {
      WHERE c.callee_id = $1 AND c.status IN ('missed', 'ringing') AND c.created_at > now() - interval '30 days'
        AND (c.status = 'missed' OR c.created_at < now() - interval '60 seconds')
      ORDER BY c.created_at DESC LIMIT 20`, [req.creatorId]);
-  const unseen = await db.query(`SELECT COUNT(*)::int AS n FROM calls c WHERE ${MISSED_SQL} AND NOT ${CONTACT_CALL_SQL}`, [req.creatorId]);
-  const unseenGroups = await db.query(`SELECT COUNT(*)::int AS n FROM calls c WHERE ${MISSED_SQL} AND ${CONTACT_CALL_SQL}`, [req.creatorId]);
+  const unseen = await db.query(`SELECT COUNT(*)::int AS n FROM calls c WHERE ${MISSED_SQL} AND c.space IS NULL AND NOT ${CONTACT_CALL_SQL}`, [req.creatorId]);
+  const unseenGroups = await db.query(`SELECT COUNT(*)::int AS n FROM calls c WHERE ${MISSED_SQL} AND c.space IS NULL AND ${CONTACT_CALL_SQL}`, [req.creatorId]);
   const contactIds = new Set((await db.all('SELECT contact_id FROM phone_contacts WHERE owner_id = $1', [req.creatorId])).map((r) => r.contact_id));
   res.json({ calls: calls.filter((c) => !contactIds.has(c.caller_id)), unseen: unseen.n, unseenGroups: unseenGroups.n });
 });
 // { space: 'groups' } : appels manqués des contacts vus (dans Groupes) ; sinon ceux de la partie « Appels ».
 app.post('/api/calls-missed/seen', requireAuth, async (req, res) => {
-  const groups = req.body && req.body.space === 'groups';
-  await db.query(`UPDATE calls c SET callee_seen = TRUE WHERE ${MISSED_SQL} AND ${groups ? '' : 'NOT '}${CONTACT_CALL_SQL}`, [req.creatorId]);
+  const groups = req.body && req.body.space === 'groups', space = projetsRoutes.espaceOf(req.body && req.body.space);
+  if (space) { await db.query(`UPDATE calls c SET callee_seen = TRUE WHERE ${MISSED_SQL} AND c.space = $2`, [req.creatorId, space]); return res.json({ ok: true }); }
+  await db.query(`UPDATE calls c SET callee_seen = TRUE WHERE ${MISSED_SQL} AND c.space IS NULL AND ${groups ? '' : 'NOT '}${CONTACT_CALL_SQL}`, [req.creatorId]);
   res.json({ ok: true });
 });
 
@@ -2816,6 +2827,8 @@ app.post('/api/calls-missed/seen', requireAuth, async (req, res) => {
 
 // Liste des conversations du créateur connecté : dernier message avec chaque personne.
 app.get('/api/conversations', requireAuth, async (req, res) => {
+  // ?space=zando ou projets : conversations de cet espace seulement ; sinon « Messages », sans celles des espaces.
+  const space = projetsRoutes.espaceOf(req.query.space);
   const conversations = await db.all(
     `SELECT DISTINCT ON (other_id) other_id, cr.name AS other_name, cr.photo_url AS other_photo, cr.last_seen_at AS other_seen,
             CASE WHEN m.deleted_at IS NOT NULL THEN '🚫 Message supprimé' ELSE COALESCE(NULLIF(m.text, ''), '📎 ' || m.file_name,
@@ -2823,16 +2836,16 @@ app.get('/api/conversations', requireAuth, async (req, res) => {
             m.created_at, m.sender_id = $1 AS last_mine, m.read_at IS NOT NULL AS last_read
      FROM (
        SELECT CASE WHEN sender_id = $1 THEN recipient_id ELSE sender_id END AS other_id, sender_id, text, file_name, created_at, deleted_at, read_at, shared_content_id
-       FROM direct_messages WHERE sender_id = $1 OR recipient_id = $1
+       FROM direct_messages WHERE (sender_id = $1 OR recipient_id = $1) AND space IS NOT DISTINCT FROM $2
      ) m JOIN creators cr ON cr.id = m.other_id
      ORDER BY other_id, m.created_at DESC`,
-    [req.creatorId]
+    [req.creatorId, space]
   );
   conversations.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-  const unread = await db.all('SELECT sender_id, COUNT(*)::int AS n FROM direct_messages WHERE recipient_id = $1 AND read_at IS NULL GROUP BY sender_id', [req.creatorId]);
+  const unread = await db.all('SELECT sender_id, COUNT(*)::int AS n FROM direct_messages WHERE recipient_id = $1 AND read_at IS NULL AND space IS NOT DISTINCT FROM $2 GROUP BY sender_id', [req.creatorId, space]);
   const unreadBy = new Map(unread.map((u) => [u.sender_id, u.n]));
   // Conversations avec les contacts du téléphone : rangées dans « Groupes » (aperçu caché si les groupes sont protégés).
-  const contactIds = new Set((await db.all('SELECT contact_id FROM phone_contacts WHERE owner_id = $1', [req.creatorId])).map((r) => r.contact_id));
+  const contactIds = new Set(space ? [] : (await db.all('SELECT contact_id FROM phone_contacts WHERE owner_id = $1', [req.creatorId])).map((r) => r.contact_id));
   const groupsOpen = contactIds.size ? await pin.groupsOpen(req) : true;
   for (const c of conversations) {
     c.online = isOnline(c.other_seen); if (c.online) c.other_seen = null; c.unread = unreadBy.get(c.other_id) || 0; c.otherPhotoUrl = await createDownloadUrl(c.other_photo).catch(() => null); delete c.other_photo;
@@ -2852,19 +2865,25 @@ app.get('/api/messages-unread', requireAuth, async (req, res) => {
     `SELECT COUNT(*) FILTER (WHERE t.category <> 'annonce')::int AS n, COUNT(*) FILTER (WHERE t.category = 'annonce')::int AS a
      FROM support_messages m JOIN support_threads t ON t.id = m.thread_id
      WHERE t.creator_id = $1 AND m.author = 'equipe' AND m.created_at > t.user_read_at`, [req.creatorId]).catch(() => ({ n: 0, a: 0 }));
+  // Messages et appels manqués des espaces Zando et Entrepreneurs (affichés sur leur image).
+  const spaces = { zando: 0, projets: 0 };
+  for (const r of await db.all('SELECT space, COUNT(*)::int AS n FROM direct_messages WHERE recipient_id = $1 AND read_at IS NULL AND space IS NOT NULL GROUP BY space', [req.creatorId])) if (r.space in spaces) spaces[r.space] += r.n;
+  for (const r of await db.all(`SELECT c.space, COUNT(*)::int AS n FROM calls c WHERE ${MISSED_SQL} AND c.space IS NOT NULL GROUP BY c.space`, [req.creatorId])) if (r.space in spaces) spaces[r.space] += r.n;
+  for (const r of await db.all(`SELECT g.space, COUNT(*)::int AS n FROM group_messages gm JOIN chat_groups g ON g.id = gm.group_id AND g.space IS NOT NULL JOIN chat_group_members m ON m.group_id = gm.group_id AND m.creator_id = $1
+     WHERE gm.id > COALESCE(m.last_read_id, 0) AND gm.sender_id IS DISTINCT FROM $1 GROUP BY g.space`, [req.creatorId])) if (r.space in spaces) spaces[r.space] += r.n;
   // announce : messages de « l'équipe Eaji » (annonces) pas encore lus, comptés dans le badge de Messages.
-  res.json({ total: dm.n + gr.n, direct: dm.n, groups: gr.n, missedCalls: missed.n, support: sup.n, announce: sup.a || 0 });
+  res.json({ total: dm.n + gr.n, direct: dm.n, groups: gr.n, missedCalls: missed.n, support: sup.n, announce: sup.a || 0, spaces });
 });
 
 app.get('/api/messages/:withCreatorId', requireAuth, async (req, res) => {
   const messages = await db.all(
     `SELECT * FROM direct_messages
-     WHERE (sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1)
+     WHERE ((sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1)) AND space IS NOT DISTINCT FROM $3
      ORDER BY created_at ASC`,
-    [req.creatorId, req.params.withCreatorId]
+    [req.creatorId, req.params.withCreatorId, projetsRoutes.espaceOf(req.query.space)]
   );
   for (const m of messages) await chat.withUrls(m);
-  await db.query('UPDATE direct_messages SET read_at = now() WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL', [req.creatorId, req.params.withCreatorId]);
+  await db.query('UPDATE direct_messages SET read_at = now() WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL AND space IS NOT DISTINCT FROM $3', [req.creatorId, req.params.withCreatorId, projetsRoutes.espaceOf(req.query.space)]);
   const other = await db.query('SELECT last_seen_at FROM creators WHERE id = $1', [req.params.withCreatorId]).catch(() => null);
   const live = other && isOnline(other.last_seen_at); // en ligne : l'heure change sans arrêt, elle n'est pas envoyée (sinon tout repart à chaque fois)
   res.json({ messages, contact: other ? { online: live, lastSeen: live ? null : other.last_seen_at } : null });
@@ -2875,25 +2894,26 @@ app.get('/api/messages/:withCreatorId/recent', requireAuth, async (req, res) => 
   const rows = await db.all(
     `SELECT id, sender_id = $1 AS mine, CASE WHEN deleted_at IS NOT NULL THEN '🚫 Message supprimé' ELSE text END AS text,
             audio_key IS NOT NULL AS voice, CASE WHEN deleted_at IS NULL THEN file_name END AS file, shared_content_id IS NOT NULL AS shared, created_at
-     FROM direct_messages WHERE (sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1)
-     ORDER BY created_at DESC LIMIT 4`, [req.creatorId, req.params.withCreatorId]);
-  await db.query('UPDATE direct_messages SET read_at = now() WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL', [req.creatorId, req.params.withCreatorId]);
+     FROM direct_messages WHERE ((sender_id = $1 AND recipient_id = $2) OR (sender_id = $2 AND recipient_id = $1)) AND space IS NOT DISTINCT FROM $3
+     ORDER BY created_at DESC LIMIT 4`, [req.creatorId, req.params.withCreatorId, projetsRoutes.espaceOf(req.query.space)]);
+  await db.query('UPDATE direct_messages SET read_at = now() WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL AND space IS NOT DISTINCT FROM $3', [req.creatorId, req.params.withCreatorId, projetsRoutes.espaceOf(req.query.space)]);
   res.json({ messages: rows.reverse() });
 });
 
 app.post('/api/messages/:withCreatorId', requireAuth, async (req, res) => {
   const { text, audioKey } = req.body;
+  const space = projetsRoutes.espaceOf(req.body.space), link = `${{ zando: 'zandodm', projets: 'projetdm' }[space] || 'dm'}:${req.creatorId}`, mark = space === 'zando' ? '🌐 Zando · ' : space ? '🤝 Entrepreneurs · ' : '';
   if (audioKey) {
     // Message vocal : la clé doit avoir été délivrée à cet expéditeur.
     if (!String(audioKey).startsWith(`${req.creatorId}/`)) return res.status(403).json({ error: 'Message vocal non autorisé.' });
     if (req.params.withCreatorId === req.creatorId) return res.status(400).json({ error: 'Tu ne peux pas t\'écrire à toi-même.' });
     if (await isBlockedBetween(req.creatorId, req.params.withCreatorId)) return res.status(403).json({ error: 'Tu ne peux pas écrire à ce compte.' });
     const voice = await db.query(
-      'INSERT INTO direct_messages (sender_id, recipient_id, text, audio_key) VALUES ($1, $2, $3, $4) RETURNING id',
-      [req.creatorId, req.params.withCreatorId, '🎤 Message vocal', audioKey]
+      'INSERT INTO direct_messages (sender_id, recipient_id, text, audio_key, space) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+      [req.creatorId, req.params.withCreatorId, '🎤 Message vocal', audioKey, space]
     );
     const vs = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
-    if (vs) notify(req.params.withCreatorId, 'message', `🎤 ${vs.name} t'a envoyé un message vocal.`, `dm:${req.creatorId}`, { title: vs.name, body: '🎤 Message vocal' });
+    if (vs) notify(req.params.withCreatorId, 'message', `🎤 ${vs.name} t'a envoyé un message vocal.`, link, { title: mark + vs.name, body: '🎤 Message vocal' });
     return res.status(201).json({ messageId: voice.id });
   }
   // Pièce jointe (photo, vidéo, document, musique… tout type de fichier).
@@ -2903,11 +2923,11 @@ app.post('/api/messages/:withCreatorId', requireAuth, async (req, res) => {
     if (req.params.withCreatorId === req.creatorId) return res.status(400).json({ error: 'Tu ne peux pas t\'écrire à toi-même.' });
     if (await isBlockedBetween(req.creatorId, req.params.withCreatorId)) return res.status(403).json({ error: 'Tu ne peux pas écrire à ce compte.' });
     const fm = await db.query(
-      'INSERT INTO direct_messages (sender_id, recipient_id, text, file_key, file_name, file_mime, file_size) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
-      [req.creatorId, req.params.withCreatorId, String(text || '').trim().slice(0, MSG_MAX_CHARS), att.file.key, att.file.name, att.file.mime, att.file.size]);
+      'INSERT INTO direct_messages (sender_id, recipient_id, text, file_key, file_name, file_mime, file_size, space) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id',
+      [req.creatorId, req.params.withCreatorId, String(text || '').trim().slice(0, MSG_MAX_CHARS), att.file.key, att.file.name, att.file.mime, att.file.size, space]);
     const snd = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
-    if (snd) notify(req.params.withCreatorId, 'message', `📎 ${snd.name} t'a envoyé un fichier.`, `dm:${req.creatorId}`,
-      { title: snd.name, body: `📎 ${String(att.file.mime || '').startsWith('image/') ? 'Photo' : String(att.file.mime || '').startsWith('video/') ? 'Vidéo' : att.file.name}` });
+    if (snd) notify(req.params.withCreatorId, 'message', `📎 ${snd.name} t'a envoyé un fichier.`, link,
+      { title: mark + snd.name, body: `📎 ${String(att.file.mime || '').startsWith('image/') ? 'Photo' : String(att.file.mime || '').startsWith('video/') ? 'Vidéo' : att.file.name}` });
     return res.status(201).json({ messageId: fm.id });
   }
   if (!text || !String(text).trim()) return res.status(400).json({ error: 'Message vide.' });
@@ -2915,12 +2935,12 @@ app.post('/api/messages/:withCreatorId', requireAuth, async (req, res) => {
   if (req.params.withCreatorId === req.creatorId) return res.status(400).json({ error: 'Tu ne peux pas t\'écrire à toi-même.' });
   if (await isBlockedBetween(req.creatorId, req.params.withCreatorId)) return res.status(403).json({ error: 'Tu ne peux pas écrire à ce compte.' });
   const message = await db.query(
-    'INSERT INTO direct_messages (sender_id, recipient_id, text) VALUES ($1, $2, $3) RETURNING id',
-    [req.creatorId, req.params.withCreatorId, text]
+    'INSERT INTO direct_messages (sender_id, recipient_id, text, space) VALUES ($1, $2, $3, $4) RETURNING id',
+    [req.creatorId, req.params.withCreatorId, text, space]
   );
   const sender = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
-  if (sender) notify(req.params.withCreatorId, 'message', `💬 Nouveau message de ${sender.name}.`, `dm:${req.creatorId}`,
-    { title: sender.name, body: String(text).trim().slice(0, 160) });
+  if (sender) notify(req.params.withCreatorId, 'message', `💬 Nouveau message de ${sender.name}.`, link,
+    { title: mark + sender.name, body: String(text).trim().slice(0, 160) });
   res.status(201).json({ messageId: message.id });
 });
 

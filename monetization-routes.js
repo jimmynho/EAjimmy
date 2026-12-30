@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const M = require('./monetization');
 const G = require('./payment-gateways');
 const GP = require('./google-play');
+const PROMO = require('./promo-routes');
 const { isMonetizedCreator, ZONES, zoneOf } = require('./world-countries');
 
 // SOLDE EAJI : chacun peut déposer de l'argent (2 % de frais) et l'utiliser DANS Eaji
@@ -230,6 +231,10 @@ const MIGRATIONS = [
   `ALTER TABLE wallet_entries ADD CONSTRAINT wallet_entries_kind_check CHECK (kind IN
      ('depot','envoi','reception','retrait','remboursement','achat','zando_achat','zando_gain'))`,
   ...GP.MIGRATIONS,
+  'ALTER TABLE payment_requests DROP CONSTRAINT IF EXISTS payment_requests_purpose_check',
+  `ALTER TABLE payment_requests ADD CONSTRAINT payment_requests_purpose_check CHECK (purpose IN
+     ('premium_essai','premium_mois','premium_trimestre','premium_annee','entreprise_essai','entreprise_mois','entreprise_annee','video','achat','cadeau','cadeau_live','don','annonce','depot',
+      'pub_essai','pub_basique','pub_standard','pub_illimite','montage_mois','montage_trimestre','montage_annee','soutien','billet_live','sans_marque','promo'))`,
 ];
 // Nom de ville comparable : sans accents, majuscules ni espaces en trop (« Kinshasa », « kinshasa ») .
 const cityNorm = (v) => String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -251,6 +256,7 @@ const PURPOSE_LABELS = {
   video: 'Vidéo payante', achat: 'Achat de contenu', cadeau: 'Cadeau à un créateur', cadeau_live: 'Cadeau pendant un live',
   soutien: 'Soutien à une publication', billet_live: "Billet d'entrée d'un live",
   sans_marque: 'Téléchargement sans la marque Eaji',
+  promo: 'Budget de sponsorisation (Zando et Entrepreneurs)',
   don: 'Don à Eaji', annonce: 'Publicité entreprise', depot: 'Dépôt sur le portefeuille',
   pub_essai: AD_SPACE_PLANS.pub_essai.label, pub_basique: AD_SPACE_PLANS.pub_basique.label, pub_standard: AD_SPACE_PLANS.pub_standard.label, pub_illimite: AD_SPACE_PLANS.pub_illimite.label,
   // Les conditions s'affichent au moment du paiement (10 montages par jour, total de la formule).
@@ -473,6 +479,9 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
       if (!ad) return res.status(404).json({ error: 'Annonce introuvable.' });
       amountUsd = M.BUSINESS_AD_PLANS[ad.plan].price;
       description = `Publicité « ${ad.company} » (${M.BUSINESS_AD_PLANS[ad.plan].label})`;
+    } else if (purpose === 'promo') {
+      amountUsd = M.round2(req.body.amount);
+      if (!(amountUsd >= 1) || amountUsd > PROMO.BUDGET_MAX) return res.status(400).json({ error: `Le budget doit être entre 1 $ et ${PROMO.BUDGET_MAX} $.` });
     } else if (purpose === 'depot') {
       amountUsd = M.round2(req.body.amount);
       if (!(amountUsd >= 1) || amountUsd > 10000) return res.status(400).json({ error: 'Montant de dépôt invalide.' });
@@ -780,6 +789,9 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
         const payer = await db.query('SELECT name FROM creators WHERE id = $1', [p.payer_id]);
         await notify(live.creator_id, 'vente', `🎟️ ${payer ? payer.name : 'Quelqu\'un'} a acheté un billet pour ton live (+${split.creator} $ pour toi).`, 's-paiements', { from: p.payer_id });
       }
+    } else if (p.purpose === 'promo') {
+      await PROMO.credit(db, p.payer_id, paid, 'achat', p.id);
+      await ledger('eaji', null, 'publicite', amount);
     } else if (p.purpose === 'don') {
       await ledger('eaji', null, 'don', amount);
     } else if (p.purpose === 'annonce') {
@@ -1500,6 +1512,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
     for (const t of ['content_access', 'live_tickets']) await db.query(`DELETE FROM ${t} WHERE payment_id = $1`, [paymentId]);
     await db.query('UPDATE ad_subscriptions SET ends_at = LEAST(ends_at, now()) WHERE id IN (SELECT ad_subscription_id FROM ad_payments WHERE payment_id = $1)', [paymentId]);
     await db.query("UPDATE business_ads SET ends_at = LEAST(ends_at, now()) WHERE id = (SELECT target_id FROM payment_requests WHERE id = $1 AND purpose = 'annonce')", [paymentId]);
+    await PROMO.refund(db, paymentId);
   }
   GP.register({ app, db, requireAuth, rateLimit, finalize: finalizePayment, reverse: reverseGoogle, notifyAdmins, isLeader });
 

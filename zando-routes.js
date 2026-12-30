@@ -7,6 +7,7 @@
 //    remise, puis versé au vendeur et au livreur ; il est rendu si la commande est annulée. Ce paiement suit le même
 //    réglage que les transferts (TRANSFERS_ENABLED) : éteint tant que l'autorisation n'est pas obtenue.
 const crypto = require('crypto');
+const { readMedia, mediaOut, viewCounter } = require('./projets-routes');
 
 const ID_TYPES = { carte_identite: "Carte d'identité nationale", carte_electeur: "Carte d'électeur", passeport: 'Passeport', permis: 'Permis de conduire' };
 const CATEGORIES = ['alimentation', 'mode', 'telephones', 'electronique', 'maison', 'beaute', 'agriculture', 'vehicules', 'construction', 'livres', 'enfants', 'artisanat', 'autre'];
@@ -71,9 +72,15 @@ const MIGRATIONS = [
      creator_id UUID NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
      reason TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
      PRIMARY KEY (item_id, creator_id))`,
+  // Chaque article porte son adresse, son contact, jusqu'à 5 photos et 3 vidéos ; il peut être sponsorisé.
+  'ALTER TABLE zando_items ADD COLUMN IF NOT EXISTS address TEXT',
+  'ALTER TABLE zando_items ADD COLUMN IF NOT EXISTS contact TEXT',
+  "ALTER TABLE zando_items ADD COLUMN IF NOT EXISTS videos JSONB NOT NULL DEFAULT '[]'::jsonb",
+  'ALTER TABLE zando_items ADD COLUMN IF NOT EXISTS view_count INTEGER NOT NULL DEFAULT 0',
 ];
 
-function register({ app, db, pool, requireAuth, requireAdminPermission, createDownloadUrl, isKnownCountry, isBlockedBetween, notify, notifyAdmins, rateLimit, convertFromUSD, isSupportedCurrency, walletBalance, walletOpen, transfersEnabled, watch }) {
+function register({ app, db, pool, promo, requireAuth, requireAdminPermission, createDownloadUrl, isKnownCountry, isBlockedBetween, notify, notifyAdmins, rateLimit, convertFromUSD, isSupportedCurrency, walletBalance, walletOpen, transfersEnabled, watch }) {
+  const seen = viewCounter(db, 'zando_items');
   const own = (id, key) => key && String(key).startsWith(`${id}/`) && !String(key).includes('..');
   const clean = (v, n) => String(v || '').trim().replace(/\s+/g, ' ').slice(0, n);
   const url = (k) => (k ? createDownloadUrl(k).catch(() => null) : null);
@@ -159,10 +166,12 @@ function register({ app, db, pool, requireAuth, requireAdminPermission, createDo
 
   // ---------- Articles ----------
   async function itemOut(r, viewer) {
+    const m = await mediaOut(r, url), mine = r.seller_id === viewer.id;
     return { id: r.id, title: r.title, description: r.description, category: r.category, price: Number(r.price), currency: r.currency,
-      priceLocal: toCur(toUsd(r.price, r.currency), viewer.gift_currency || 'USD'), photos: (await Promise.all((r.photos || []).map(url))).filter(Boolean),
+      priceLocal: toCur(toUsd(r.price, r.currency), viewer.gift_currency || 'USD'), photos: m.photos, videos: m.videos, cover: m.cover, address: r.address, contact: r.contact, views: r.view_count, promo: r.promo || null,
+      ...(mine ? { keys: { photos: r.photos, videos: r.videos } } : {}),
       countryCode: r.country_code, city: r.city, area: r.area, status: r.status, createdAt: r.created_at,
-      seller: { id: r.seller_id, name: r.business_name || r.seller_name, photoUrl: await url(r.seller_photo), sales: r.sales }, mine: r.seller_id === viewer.id };
+      seller: { id: r.seller_id, name: r.business_name || r.seller_name, photoUrl: await url(r.seller_photo), sales: r.sales }, mine };
   }
   const ITEM_SQL = `SELECT i.*, cr.name AS seller_name, cr.photo_url AS seller_photo, zp.business_name,
       (SELECT COUNT(*)::int FROM zando_orders o WHERE o.seller_id = i.seller_id AND o.status = 'livree') AS sales
@@ -182,9 +191,16 @@ function register({ app, db, pool, requireAuth, requireAdminPermission, createDo
     if (CATEGORIES.includes(req.query.category)) { params.push(req.query.category); where += ` AND i.category = $${params.length}`; }
     if (UUID_RE.test(String(req.query.seller || ''))) { params.push(req.query.seller); where += ` AND i.seller_id = $${params.length}`; }
     const page = Math.min(50, Math.max(0, parseInt(req.query.page, 10) || 0));
+    // Articles sponsorisés : trois au plus en tête de chaque page, seulement s'ils correspondent à la recherche.
+    const picked = await promo.pick({ viewer: req.creatorId, country: u.country_code, kinds: ['article'], n: 24 }), tops = [];
+    if (picked.length) {
+      const by = new Map((await db.all(`${ITEM_SQL} WHERE i.status = 'actif' AND ${NOT_BLOCKED('i.seller_id')} ${where} AND $2::text IS NOT NULL AND $3::text IS NOT NULL AND i.id = ANY($${params.length + 1}::uuid[])`, [...params, picked.map((c) => c.target_id)])).map((r) => [r.id, r]));
+      for (const c of picked) { if (tops.length < 3 && by.has(c.target_id)) tops.push({ ...by.get(c.target_id), promo: c.id }); }
+    }
     const rows = await db.all(`${ITEM_SQL} WHERE i.status = 'actif' AND ${NOT_BLOCKED('i.seller_id')} ${where}
       ORDER BY (i.country_code = $2 AND i.city_norm = $3) DESC, (i.country_code = $2) DESC, i.created_at DESC LIMIT 31 OFFSET ${page * 30}`, params);
-    res.json({ items: await Promise.all(rows.slice(0, 30).map((r) => itemOut(r, u))), more: rows.length > 30 });
+    const top = new Set(tops.map((r) => r.id));
+    res.json({ items: await Promise.all([...tops, ...rows.slice(0, 30).filter((r) => !top.has(r.id))].map((r) => itemOut(r, u))), more: rows.length > 30 });
   });
   app.get('/api/zando/my-items', requireAuth, async (req, res) => {
     const u = await me(req.creatorId), rows = await db.all(`${ITEM_SQL.replace("AND zp.status = 'verifie' AND zp.is_seller", '')} WHERE i.seller_id = $1 AND i.status <> 'supprime' ORDER BY i.created_at DESC LIMIT 200`, [req.creatorId]);
@@ -194,26 +210,28 @@ function register({ app, db, pool, requireAuth, requireAdminPermission, createDo
     if (!UUID_RE.test(req.params.id)) return res.status(404).json({ error: 'Article introuvable.' });
     const r = await db.query(`${ITEM_SQL} WHERE i.id = $2 AND i.status IN ('actif', 'epuise') AND ${NOT_BLOCKED('i.seller_id')}`, [req.creatorId, req.params.id]);
     if (!r) return res.status(404).json({ error: 'Article introuvable.' });
+    seen(r.id, req.creatorId, r.seller_id);
     res.json({ item: await itemOut(r, await me(req.creatorId)) });
   });
   async function readItem(req) {
     const b = req.body || {}, p = await partner(req.creatorId);
-    if (!p || p.status !== 'verifie' || !p.is_seller) throw bad(403, "Ton compte vendeur n'est pas encore validé par l'équipe Eaji.", 'vendeur_requis');
+    // Dossier envoyé : l'article peut déjà être préparé. Il reste caché jusqu'à la validation du vendeur.
+    if (!p || !p.is_seller || !['verifie', 'en_attente'].includes(p.status)) throw bad(403, 'Envoie d\'abord ton dossier de vendeur (une seule fois).', 'vendeur_requis');
     const title = clean(b.title, 100), description = String(b.description || '').trim().slice(0, 2000), price = round2(b.price), currency = String(b.currency || '').toUpperCase();
     if (title.length < 3) throw bad(400, "Écris le nom de l'article.");
     if (!isSupportedCurrency(currency)) throw bad(400, 'Choisis la devise du prix.');
     if (!(price > 0) || price > 1e10 || !(toUsd(price, currency) >= 0.01)) throw bad(400, 'Prix invalide.');
-    const photos = (Array.isArray(b.photos) ? b.photos : []).slice(0, 6);
-    if (!photos.length) throw bad(400, "Ajoute au moins une photo de l'article.");
-    if (!photos.every((k) => own(req.creatorId, k))) throw bad(403, 'Fichier non autorisé.');
+    const m = readMedia(b, req.creatorId, bad), address = clean(b.address, 200), contact = clean(b.contact, 30);
+    if (address.length < 6) throw bad(400, "Écris l'adresse où se trouve l'article.");
+    if (contact.replace(/\D/g, '').length < 8) throw bad(400, 'Écris le numéro de contact.');
     const cc = isKnownCountry(String(b.countryCode || '').toUpperCase()) ? String(b.countryCode).toUpperCase() : p.country_code, city = clean(b.city, 80) || p.city, area = clean(b.area, 80) || p.area;
     const category = CATEGORIES.includes(b.category) ? b.category : 'autre';
-    return [title, description || null, category, price, currency, photos, cc, city, area, norm([title, description, category, p.business_name, city, area, cc].join(' ')), norm(city)];
+    return [title, description || null, category, price, currency, m.photos, cc, city, area, norm([title, description, category, p.business_name, city, area, address, cc].join(' ')), norm(city), address, contact, JSON.stringify(m.videos)];
   }
   app.post('/api/zando/items', requireAuth, perHour('zandoitem', 60), guard(async (req, res) => {
     const v = await readItem(req), n = await db.query("SELECT COUNT(*)::int AS n FROM zando_items WHERE seller_id = $1 AND status IN ('actif', 'epuise')", [req.creatorId]);
     if (n.n >= 200) throw bad(400, '200 articles au maximum.');
-    const r = await db.query('INSERT INTO zando_items (seller_id, title, description, category, price, currency, photos, country_code, city, area, search_norm, city_norm) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id', [req.creatorId, ...v]);
+    const r = await db.query('INSERT INTO zando_items (seller_id, title, description, category, price, currency, photos, country_code, city, area, search_norm, city_norm, address, contact, videos) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb) RETURNING id', [req.creatorId, ...v]);
     if (watch) watch.flag({ creatorId: req.creatorId, source: 'zando', refId: r.id, origin: 'texte', text: `${v[0]} ${v[1] || ''}` }).catch(() => {});
     res.status(201).json({ id: r.id });
   }));
@@ -221,7 +239,7 @@ function register({ app, db, pool, requireAuth, requireAdminPermission, createDo
     if (!UUID_RE.test(req.params.id)) throw bad(404, 'Article introuvable.');
     let r;
     if (['actif', 'epuise'].includes(req.body && req.body.status) && !req.body.title) r = await db.query("UPDATE zando_items SET status = $3 WHERE id = $1 AND seller_id = $2 AND status IN ('actif', 'epuise') RETURNING id", [req.params.id, req.creatorId, req.body.status]);
-    else r = await db.query("UPDATE zando_items SET title = $3, description = $4, category = $5, price = $6, currency = $7, photos = $8, country_code = $9, city = $10, area = $11, search_norm = $12, city_norm = $13 WHERE id = $1 AND seller_id = $2 AND status IN ('actif', 'epuise') RETURNING id", [req.params.id, req.creatorId, ...await readItem(req)]);
+    else r = await db.query("UPDATE zando_items SET title = $3, description = $4, category = $5, price = $6, currency = $7, photos = $8, country_code = $9, city = $10, area = $11, search_norm = $12, city_norm = $13, address = $14, contact = $15, videos = $16::jsonb WHERE id = $1 AND seller_id = $2 AND status IN ('actif', 'epuise') RETURNING id", [req.params.id, req.creatorId, ...await readItem(req)]);
     if (!r) throw bad(404, 'Article introuvable.');
     res.json({ saved: true });
   }));
