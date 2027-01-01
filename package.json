@@ -20,6 +20,8 @@
     "node": "22.x"
   },
   "optionalDependencies": {
+    "jpeg-js": "0.4.4",
+    "onnxruntime-node": "1.16.3",
     "ffmpeg-static": "^5.2.0"
   }
 }

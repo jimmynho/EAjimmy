@@ -90,7 +90,7 @@ app.use(cors({ origin: true, maxAge: 7200 })); // renvoie l'adresse de la page (
 app.use(require('./compression')); // réponses compressées : moins de mégas
 const jsonSmall = express.json({ limit: '200kb' });
 // Domaines experts d'Eajimmy AI : photos jointes, lues plus loin avec une limite plus grande.
-app.use((req, res, next) => (req.path === '/api/agent/expert' ? next() : jsonSmall(req, res, next)));
+app.use((req, res, next) => (req.path === '/api/agent/expert' || req.path === '/api/safety/nudite' ? next() : jsonSmall(req, res, next)));
 // La connexion d'un téléphone est gardée, même après une mise à jour du serveur ou sur le serveur de secours.
 app.use((req, res, next) => connexions.middleware(req, res, next).catch(next));
 // « Répondre » depuis la notification du téléphone (application Android), sans ouvrir Eaji : devient une demande normale de ce compte.
@@ -349,6 +349,14 @@ async function runStartupMigrations() {
     // Réponses aux commentaires (un seul niveau) et « J'aime » sur chaque commentaire.
     'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS parent_id UUID REFERENCES content_comments(id) ON DELETE CASCADE',
     'CREATE INDEX IF NOT EXISTS content_comments_parent_idx ON content_comments (parent_id)',
+    // Publications à plusieurs fichiers (carrousel). Le premier fichier reste aussi dans content_items : rien ne change pour les autres.
+    `CREATE TABLE IF NOT EXISTS content_media (
+      content_id UUID NOT NULL REFERENCES content_items(id) ON DELETE CASCADE,
+      position SMALLINT NOT NULL, storage_key TEXT NOT NULL, name TEXT, file_size_bytes BIGINT, duration_seconds INTEGER,
+      width INTEGER, height INTEGER, thumb_key TEXT, dl_key TEXT, dl_mark TEXT,
+      PRIMARY KEY (content_id, position))`,
+    // Nombre d'abonnés : montré sur la page de chaque compte ; chacun peut encore le cacher. La liste des abonnés, elle, garde son réglage d'avant.
+    'ALTER TABLE creators ADD COLUMN IF NOT EXISTS subscriber_count_hidden BOOLEAN NOT NULL DEFAULT FALSE',
     // Commentaires avec une image, une animation ou un vocal.
     'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS media_type TEXT',
     'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS media_key TEXT',
@@ -1300,7 +1308,7 @@ app.get('/api/creators/:id', requireAuth, async (req, res) => {
     publicProfile.language = creator.language;
     publicProfile.giftCurrency = creator.gift_currency;
     publicProfile.profileVisibility = creator.profile_visibility;
-    publicProfile.subscriberCountPublic = creator.subscriber_count_public;
+    publicProfile.subscriberCountPublic = !creator.subscriber_count_hidden;
     publicProfile.premiumUntil = await money.premiumUntil(creator.id);
     publicProfile.monetized = isMonetizedCreator(creator.country_code, creator.phone);
     publicProfile.monetizationReason = monetizationReason(creator.country_code, creator.phone);
@@ -1315,7 +1323,7 @@ app.get('/api/creators/:id', requireAuth, async (req, res) => {
 app.patch('/api/creators/me/visibility', requireAuth, async (req, res) => {
   const { profileVisibility, subscriberCountPublic } = req.body;
   await db.query(
-    'UPDATE creators SET profile_visibility = COALESCE($1, profile_visibility), subscriber_count_public = COALESCE($2, subscriber_count_public) WHERE id = $3',
+    'UPDATE creators SET profile_visibility = COALESCE($1, profile_visibility), subscriber_count_public = COALESCE($2, subscriber_count_public), subscriber_count_hidden = COALESCE(NOT $2::boolean, subscriber_count_hidden) WHERE id = $3',
     [profileVisibility, subscriberCountPublic, req.creatorId]
   );
   res.json({ updated: true });
@@ -1506,6 +1514,40 @@ const TEXT_BGS = ['or', 'turquoise', 'corail', 'violet', 'nuit', 'foret', 'orang
   'bonbon', 'peche', 'menthe', 'pagne', 'points', 'rayures', 'confettis', 'vagues'];
 const textBgOf = (v) => (TEXT_BGS.includes(String(v)) ? String(v) : null);
 
+// Plusieurs fichiers du même type dans une seule publication (les mêmes nombres que dans l'application).
+const MULTI_MAX = { video_courte: 6, video_longue: 6, film: 6, photo: 10, musique: 10, podcast: 10, livre: 10, pdf: 10, powerpoint: 10 };
+function moreFilesOf(body, creatorId) {
+  const list = Array.isArray(body.more) ? body.more : [];
+  if (!list.length) return { files: [] };
+  const max = MULTI_MAX[body.contentType] || 1;
+  if (list.length + 1 > max) return { error: `${max} fichiers au maximum pour ce type de publication.` };
+  const files = [], seen = new Set([String(body.storageUrl || '')]);
+  for (const m of list) {
+    const key = String((m && m.storageUrl) || '');
+    if (!key.startsWith(`${creatorId}/`) || key.includes('..') || key.length > 400 || seen.has(key)) return { error: 'Fichier non autorisé.', status: 403 };
+    seen.add(key);
+    const size = validateFileSize(body.contentType, m.fileSizeBytes);
+    if (!size.valid) return { error: size.error };
+    const seconds = Number(m.durationSeconds) > 0 ? Math.round(Number(m.durationSeconds)) : null;
+    if (VIDEO_TYPES.includes(body.contentType) && seconds > MAX_VIDEO_SECONDS) return { error: 'Une vidéo ne peut pas dépasser 60 minutes.' };
+    files.push({ key, size: m.fileSizeBytes, seconds, name: String(m.name || '').trim().slice(0, 120) || null, dims: mediaDims(m.mediaWidth, m.mediaHeight), thumb: thumbOf(m, creatorId) });
+  }
+  return { files };
+}
+// Ajoute la liste des fichiers aux publications qui en ont plusieurs (jamais pour un contenu payant pas encore débloqué).
+async function withMedia(items) {
+  const rows = items.length ? await db.all('SELECT content_id, position, storage_key, name, duration_seconds, width, height, thumb_key FROM content_media WHERE content_id = ANY($1::uuid[]) ORDER BY content_id, position', [items.map((i) => i.id)]) : [];
+  const by = new Map(); for (const r of rows) { if (!by.has(r.content_id)) by.set(r.content_id, []); by.get(r.content_id).push(r); }
+  for (const it of items) {
+    const list = by.get(it.id); if (!list || list.length < 2) continue;
+    it.media_count = list.length;
+    if (it.locked || !it.fileUrl) continue;
+    it.media = await Promise.all(list.map(async (m) => ({ url: m.position ? await createDownloadUrl(m.storage_key).catch(() => null) : it.fileUrl,
+      thumbUrl: m.position ? (m.thumb_key ? await createDownloadUrl(m.thumb_key).catch(() => null) : null) : it.thumbUrl, name: m.name, w: m.width, h: m.height, seconds: m.duration_seconds })));
+  }
+  return items;
+}
+
 app.post('/api/content', requireAuth, async (req, res) => {
   const { contentType, title, visibilityScope, fileSizeBytes } = req.body;
   let { storageUrl } = req.body;
@@ -1525,7 +1567,11 @@ app.post('/api/content', requireAuth, async (req, res) => {
   }
 
   // Durée des vidéos (lue par le téléphone avant l'envoi) : 60 minutes au maximum.
-  const durationSeconds = Number(req.body.durationSeconds) > 0 ? Math.round(Number(req.body.durationSeconds)) : null;
+  let durationSeconds = Number(req.body.durationSeconds) > 0 ? Math.round(Number(req.body.durationSeconds)) : null;
+  const firstSeconds = durationSeconds, more = textOnly ? { files: [] } : moreFilesOf(req.body, req.creatorId);
+  if (more.error) return res.status(more.status || 400).json({ error: more.error });
+  // Plusieurs vidéos : la plus longue compte pour la règle des vidéos de plus de 3 minutes.
+  if (more.files.length) durationSeconds = Math.max(0, durationSeconds || 0, ...more.files.map((m) => m.seconds || 0)) || null;
   if (VIDEO_TYPES.includes(contentType) && durationSeconds > MAX_VIDEO_SECONDS) {
     return res.status(400).json({ error: 'Une vidéo ne peut pas dépasser 60 minutes.' });
   }
@@ -1574,6 +1620,14 @@ app.post('/api/content', requireAuth, async (req, res) => {
   // Format d'origine de la vidéo (mesuré par le téléphone avant l'envoi).
   const dims = mediaDims(req.body.mediaWidth, req.body.mediaHeight);
   if (dims) await db.query('UPDATE content_items SET media_width = $2, media_height = $3 WHERE id = $1', [content.id, dims.w, dims.h]);
+  if (more.files.length) {
+    const all = [{ key: storageUrl, size: fileSizeBytes, seconds: firstSeconds, name: String(req.body.name || '').trim().slice(0, 120) || null, dims, thumb }, ...more.files];
+    for (let k = 0; k < all.length; k++) {
+      const m = all[k];
+      await db.query('INSERT INTO content_media (content_id, position, storage_key, name, file_size_bytes, duration_seconds, width, height, thumb_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING',
+        [content.id, k, m.key, m.name, m.size || null, m.seconds, m.dims ? m.dims.w : null, m.dims ? m.dims.h : null, m.thumb ? m.thumb.key : null]);
+    }
+  }
   // Vidéo importée depuis un lien : la source est gardée et affichée.
   const imported = engage.importSiteOf(req.body.importedFrom);
   if (imported) await db.query('UPDATE content_items SET imported_from = $1 WHERE id = $2', [imported.url.slice(0, 500), content.id]);
@@ -1583,10 +1637,11 @@ app.post('/api/content', requireAuth, async (req, res) => {
   await cycles.markDuplicate(content.id, { fingerprint: req.body.fingerprint, sourceFingerprint: req.body.sourceFingerprint,
     importedFrom: imported ? imported.url.slice(0, 500) : null }).catch(() => null);
   // Deuxième vérification par le serveur, directement sur le fichier stocké (sans faire attendre).
-  if (!aiMarkers.length && !textOnly) watch.checkAiInStorage(content.id, storageUrl).catch(() => {});
+  if (!aiMarkers.length && !textOnly) (async () => { for (const k of [storageUrl, ...more.files.map((m) => m.key)]) await watch.checkAiInStorage(content.id, k); })().catch(() => {});
   watch.flag({ creatorId: req.creatorId, source: 'publication', refId: content.id, origin: 'texte', text: title }).catch(() => {});
   res.status(201).json({ contentId: content.id, status: content.status });
   if (content.status === 'actif') notifyFollowersNewPost(content.id).catch(() => {});
+  else if (agentRef) agentRef.detecter(content.id).catch(() => {}); // pas vérifiée sur le téléphone : le serveur regarde tout de suite
 });
 
 // ==== Nouvelle publication : les abonnés sont prévenus (cloche + notification sur le téléphone + nombre sur l'icône) ====
@@ -1925,7 +1980,7 @@ async function feedItems(viewerId, country, contentId, onlyIds) {
     delete item.storage_url;
     delete item.creator_photo_key;
   }
-  return items;
+  return withMedia(items);
 }
 
 // Type de contenu choisi dans Découvrir (musique, PDF, livre…) ; les anciens types vont avec le plus proche.
@@ -2046,7 +2101,9 @@ app.get('/api/creators/:id/public', async (req, res) => {
     zone: creator.zone,
     primaryContentType: creator.primary_content_type,
     photoUrl: await createDownloadUrl(creator.photo_url).catch(() => null),
-    subscriberCount: creator.subscriber_count_public || viewerId === creator.id ? followers.total : null,
+    subscriberCount: !creator.subscriber_count_hidden || viewerId === creator.id ? followers.total : null,
+    followersListPublic: Boolean(creator.subscriber_count_public && !creator.subscriber_count_hidden),
+    likesTotal: await likesReceived(creator.id),
     isFollowing,
     isMe: viewerId === creator.id,
     premium: creatorPremium,
@@ -2066,7 +2123,7 @@ app.get('/api/creators/:id/public', async (req, res) => {
                    fileUrl: a.locked ? null : await createDownloadUrl(c.storage_url).catch(() => null),
                    lightUrl: a.locked || !c.light_key ? undefined : await createDownloadUrl(c.light_key).catch(() => null) });
       }
-      return out;
+      return withMedia(out);
     })(),
   });
 });
@@ -2461,6 +2518,7 @@ accessRoutes.register({ app, db, bcrypt, requireAuth, rateLimit, findAccount: ex
   sendSms: SMS_PROVIDER_CONNECTED ? sendSmsReal : null, notifyAdmins,
   whatsapp, normalizePhone: extrasRoutes.normalizePhone, dialable: extrasRoutes.dialable, adminWhatsapp: extrasRoutes.ADMIN_WHATSAPP, getFirebase: () => firebase });
 const thumbs = videoThumbs.register({ db, createDownloadUrl, uploadThroughServer, buildStorageKey });
+require('./nudite').register({ app, rateLimit });
 if (STORAGE_CONNECTED) videoLegere.start({ db, isLeader: leader.isLeader, createDownloadUrl, uploadThroughServer, buildStorageKey,
   firstMs: Number(process.env.EAJI_LEGERES_DEBUT_MS) || undefined, everyMs: Number(process.env.EAJI_LEGERES_TOUTES_MS) || undefined });
 downloadRoutes.register({ app, db, feedItems, optionalViewerId, createDownloadUrl, uploadThroughServer, buildStorageKey, rateLimit });

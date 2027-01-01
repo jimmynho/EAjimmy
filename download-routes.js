@@ -151,7 +151,8 @@ function register({ app, db, feedItems, optionalViewerId, createDownloadUrl, upl
       if (!r.ok || !fs.existsSync(out) || fs.statSync(out).size < 1000) throw new Error(`ffmpeg : ${r.err.split('\n').filter(Boolean).slice(-2).join(' ') || 'échec'}`);
       const key = buildStorageKey(row.creator_id, `eaji-telechargement.${ext}`);
       await uploadThroughServer(key, mime, fs.createReadStream(out), fs.statSync(out).size);
-      await db.query('UPDATE content_items SET dl_key = $2, dl_mark = $3 WHERE id = $1', [row.id, key, mark.tag]);
+      if (row.part) await db.query('UPDATE content_media SET dl_key = $2, dl_mark = $3 WHERE content_id = $1 AND position = $4', [row.cid, key, mark.tag, row.part]);
+      else await db.query('UPDATE content_items SET dl_key = $2, dl_mark = $3 WHERE id = $1', [row.id, key, mark.tag]);
       return key;
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   }
@@ -186,6 +187,14 @@ function register({ app, db, feedItems, optionalViewerId, createDownloadUrl, upl
         `SELECT c.id, c.creator_id, c.content_type, c.storage_url, c.title, c.duration_seconds, c.media_width, c.media_height,
                 c.dl_key, c.dl_mark, cr.name AS creator_name
          FROM content_items c JOIN creators cr ON cr.id = c.creator_id WHERE c.id = $1`, [req.params.id]);
+      // Publication à plusieurs fichiers : ?part=2 donne le troisième.
+      const part = Math.max(0, Math.min(20, parseInt(req.query.part, 10) || 0));
+      if (row && part) {
+        const m = await db.query('SELECT storage_key, duration_seconds, width, height, dl_key, dl_mark, name FROM content_media WHERE content_id = $1 AND position = $2', [row.id, part]);
+        if (!m) return res.status(404).json({ error: 'Cette publication n\'a pas de fichier à télécharger.' });
+        Object.assign(row, { cid: row.id, part, id: `${row.id}:${part}`, storage_url: m.storage_key, duration_seconds: m.duration_seconds, media_width: m.width, media_height: m.height, dl_key: m.dl_key, dl_mark: m.dl_mark,
+          title: m.name && !VIDEO_KINDS.includes(row.content_type) && row.content_type !== 'photo' ? m.name : `${row.title || 'publication'} ${part + 1}` });
+      }
       if (!row || !row.storage_url) return res.status(404).json({ error: 'Cette publication n\'a pas de fichier à télécharger.' });
       // Téléchargement SANS la marque : il faut un achat (0,50 $) pas encore utilisé. Le même achat sert encore
       // 30 minutes (si le téléchargement a été coupé), puis il faut payer à nouveau.
@@ -195,7 +204,7 @@ function register({ app, db, feedItems, optionalViewerId, createDownloadUrl, upl
           `UPDATE download_passes SET used_at = COALESCE(used_at, now()) WHERE id = (
              SELECT id FROM download_passes WHERE payer_id = $1 AND content_id = $2
                AND (used_at IS NULL OR used_at > now() - interval '30 minutes')
-             ORDER BY used_at NULLS LAST, created_at LIMIT 1) RETURNING id`, [viewerId, row.id]);
+             ORDER BY used_at NULLS LAST, created_at LIMIT 1) RETURNING id`, [viewerId, row.cid || row.id]);
         if (!pass) return res.status(402).json({ code: 'paiement_requis', error: 'Téléchargement sans la marque : paiement demandé.' });
         const ext = extOf(row.storage_url);
         const name = safeName(row.title || 'publication').slice(0, 100) + (ext ? `.${ext}` : '');

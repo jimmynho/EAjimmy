@@ -322,7 +322,10 @@ function register({ app, db, requireAdminPermission, requireAdminPrincipal, crea
       // Lien vers ce qui a été signalé (publication, fichier, vocal…).
       try {
         if (['publication'].includes(f.source)) {
-          const c = await db.query('SELECT title, content_type, storage_url, status FROM content_items WHERE id::text = $1', [f.ref_id]);
+          const [cid, pos] = String(f.ref_id).split(':');
+          const c = await db.query('SELECT title, content_type, storage_url, status FROM content_items WHERE id::text = $1', [cid]);
+          const m = c && Number(pos) ? await db.query('SELECT storage_key FROM content_media WHERE content_id::text = $1 AND position = $2', [cid, Number(pos)]) : null;
+          if (m) c.storage_url = m.storage_key;
           if (c) { f.target = { title: c.title, kind: c.content_type, status: c.status, url: await createDownloadUrl(c.storage_url).catch(() => null) }; }
         } else if (['message', 'groupe'].includes(f.source)) {
           const t = f.source === 'message' ? 'direct_messages' : 'group_messages';
@@ -351,7 +354,9 @@ function register({ app, db, requireAdminPermission, requireAdminPrincipal, crea
   const MEDIA_SOURCES = [
     ['publication', `SELECT id::text AS ref, creator_id, storage_url AS key, content_type AS kind, NULL AS mime, title, created_at FROM content_items
                      WHERE storage_url IS NOT NULL AND status IN ('actif', 'en_revue')
-                       AND content_type IN ('photo', 'publication', 'video_courte', 'video_longue', 'film', 'musique', 'audio', 'podcast')`],
+                       AND content_type IN ('photo', 'publication', 'video_courte', 'video_longue', 'film', 'musique', 'audio', 'podcast')
+                     UNION ALL SELECT m.content_id::text || ':' || m.position, c.creator_id, m.storage_key, c.content_type, NULL, c.title, c.created_at FROM content_media m JOIN content_items c ON c.id = m.content_id
+                     WHERE m.position > 0 AND c.status IN ('actif', 'en_revue') AND c.content_type IN ('photo', 'video_courte', 'video_longue', 'film', 'musique', 'podcast')`],
     ['message', `SELECT id::text AS ref, sender_id AS creator_id, COALESCE(file_key, audio_key) AS key, CASE WHEN audio_key IS NOT NULL THEN 'vocal' ELSE 'fichier' END AS kind,
                    COALESCE(file_mime, CASE WHEN audio_key IS NOT NULL THEN 'audio/webm' END) AS mime, file_name AS title, created_at FROM direct_messages
                  WHERE deleted_at IS NULL AND (audio_key IS NOT NULL OR file_mime LIKE 'image/%' OR file_mime LIKE 'video/%' OR file_mime LIKE 'audio/%')`],
@@ -474,7 +479,11 @@ function register({ app, db, requireAdminPermission, requireAdminPrincipal, crea
     const publications = await db.all(
       `SELECT id, title, content_type, status, visibility_scope, created_at, view_count, storage_url, ai_generated, ai_source, duration_seconds, sale_price
        FROM content_items WHERE creator_id = $1 ORDER BY created_at DESC LIMIT 300`, [id]);
-    for (const p of publications) { p.url = await withUrl(p.storage_url); delete p.storage_url; }
+    const suite = await db.all('SELECT m.content_id, m.storage_key FROM content_media m JOIN content_items c ON c.id = m.content_id WHERE c.creator_id = $1 ORDER BY m.content_id, m.position', [id]);
+    for (const p of publications) {
+      p.url = await withUrl(p.storage_url); delete p.storage_url;
+      const files = suite.filter((m) => m.content_id === p.id); if (files.length > 1) p.media = await Promise.all(files.map((m) => withUrl(m.storage_key)));
+    }
     const comments = await db.all(
       `SELECT cc.id, cc.text, cc.created_at, cc.media_type, cc.media_key, ci.title AS content_title FROM content_comments cc LEFT JOIN content_items ci ON ci.id = cc.content_id
        WHERE cc.creator_id = $1 ORDER BY cc.created_at DESC LIMIT 300`, [id]);

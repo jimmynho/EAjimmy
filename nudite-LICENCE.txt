@@ -1,0 +1,7 @@
+nudite.onnx est le modele "320n" de NudeNet 3.4.2, de notAI-tech :
+https://github.com/notAI-tech/NudeNet  (paquet Python "nudenet" 3.4.2)
+Entraine avec Ultralytics YOLOv8. Licence : GNU AGPL v3
+https://www.gnu.org/licenses/agpl-3.0.html
+
+Seul changement fait pour Eaji : le numero de format du fichier (ir_version 10 -> 8),
+pour qu'il s'ouvre avec onnxruntime 1.16.3. Les poids du modele sont les memes.

@@ -14,6 +14,11 @@
 //
 // Les règles internes de rémunération ne sont jamais données à l'IA ni aux utilisateurs.
 const crypto = require('crypto');
+const nudite = require('./nudite');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { downloadTo } = require('./download-routes');
 const { blockKey, isRelay } = require('./real-ip'); // vraie adresse du visiteur (jamais celle d'un relais)
 
 const MIGRATIONS = [
@@ -352,9 +357,41 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
     }
     if (!out.length && ['photo', 'publication'].includes(c.content_type) && c.storage_url) await grab(c.storage_url);
     if (!out.length) await grab(c.thumb_key);
-    return out.slice(0, 3);
+    // Publication à plusieurs fichiers : au moins une image de chacun.
+    const more = await db.all('SELECT storage_key, thumb_key FROM content_media WHERE content_id = $1 AND position > 0 ORDER BY position', [c.id]).catch(() => []);
+    const first = out.slice(0, 3); out.length = 0;
+    for (const m of more) await grab(video ? m.thumb_key : m.storage_key);
+    return [...first, ...out];
   }
+  // Publication mise en attente seulement parce que le téléphone n'a pas pu la vérifier : le détecteur d'Eaji regarde tous ses fichiers.
+  // Personne n'y est nu → elle est mise en ligne tout de suite. Sinon (ou si un fichier est illisible), l'IA ou l'équipe décide.
+  async function detecter(id) {
+    if (!nudite.available() || !frames) return false;
+    const c = await db.query(
+      "SELECT id, creator_id, title, content_type, storage_url, duration_seconds FROM content_items WHERE id = $1 AND status = 'en_revue' AND agent_note IS NULL AND NOT agent_exempt", [id]);
+    if (!c || !['photo', 'video_courte', 'video_longue', 'film'].includes(c.content_type)) return false;
+    const more = await db.all('SELECT storage_key AS key, duration_seconds AS s FROM content_media WHERE content_id = $1 AND position > 0 ORDER BY position', [id]);
+    for (const m of [{ key: c.storage_url, s: c.duration_seconds }, ...more]) {
+      const url = await createDownloadUrl(m.key).catch(() => null), d = c.content_type === 'photo' ? 0 : Number(m.s) || 0;
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eaji-nu-')); let imgs = [];
+      // Le fichier est d'abord copié sur le serveur (200 Mo au plus) : ffmpeg ne sait pas toujours ouvrir une adresse Internet.
+      try { const src = path.join(tmp, 'fichier'); if (url) { await downloadTo(url, src, 5 * 60000, 0, 200 * 1024 * 1024); imgs = await frames(src, d > 4 ? [1, d * 0.35, d * 0.6, d * 0.85] : [0]); } }
+      catch (e) { /* illisible ou trop lourd : l'IA ou l'équipe décide */ } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+      const r = imgs.length ? await nudite.look(imgs).catch(() => null) : null;
+      if (!r || r.some((x) => !x || x.nu)) return false;
+    }
+    const done = await db.query("UPDATE content_items SET status = 'actif', agent_checked_at = now(), agent_note = 'Détecteur : personne nue non trouvée' WHERE id = $1 AND status = 'en_revue' AND agent_note IS NULL RETURNING id", [id]);
+    if (!done) return false;
+    await act('validation', 'publication', c.id, `« ${short(c.title, 80)} » vérifiée par le détecteur et mise en ligne`);
+    await notify(c.creator_id, 'publication', `✅ Ta publication « ${short(c.title, 60)} » a été vérifiée : elle est maintenant visible.`, 's-contenu');
+    return true;
+  }
+  const detectes = new Set(); // déjà regardées par le détecteur depuis le démarrage
   async function reviewPending() {
+    for (const c of await db.all("SELECT id FROM content_items WHERE status = 'en_revue' AND agent_note IS NULL AND NOT agent_exempt ORDER BY created_at DESC LIMIT 30").catch(() => [])) {
+      if (detectes.has(c.id)) continue; detectes.add(c.id);
+      await detecter(c.id).catch(() => false);
+    }
     if (!aiReady()) return;
     const items = await db.all(
       `SELECT c.id, c.creator_id, c.title, c.content_type, c.storage_url, c.thumb_key, c.duration_seconds, c.agent_note
@@ -368,8 +405,10 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
         v = jsonIn(await askClaude({
           system: "Tu es le modérateur automatique d'Eaji, un réseau social. Tu regardes une publication (images tirées de la photo ou de la vidéo, et son titre). "
             + "Réponds UNIQUEMENT par un objet JSON : {\"verdict\": \"ok\" | \"nudite\" | \"sexuel\" | \"violence\" | \"danger\" | \"doute\", \"raison\": \"une phrase en français\"}. "
-            + "« nudite » : sexe, seins ou fesses nus visibles. « sexuel » : acte ou pose sexuelle. « violence » : sang, blessures graves, cruauté. "
-            + "« danger » : armes pointées sur quelqu'un, drogue, incitation à la haine ou au suicide. Maillot de bain, sport, art non sexuel : « ok ». Si tu n'es pas sûr : « doute ».",
+            + "« nudite » : une personne sans vêtement dont les seins (femme) ou les parties génitales sont visibles. « sexuel » : acte sexuel visible. « violence » : sang, blessures graves, cruauté. "
+            + "« danger » : armes pointées sur quelqu'un, drogue, incitation à la haine ou au suicide. "
+            + "Une personne habillée est toujours « ok », même en tenue courte, moulante ou décolletée, en maillot de bain, en train de danser, ou un homme torse nu. Art non sexuel, allaitement, médecine : « ok ». "
+            + "Exception : un enfant ou un adolescent nu ou montré de façon sexuelle est toujours « sexuel ». Si tu n'es pas sûr : « doute ».",
           messages: [{ role: 'user', content: [...imgs.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.type, data: i.data } })),
             { type: 'text', text: `Titre : ${short(c.title, 500)}` }] }],
           maxTokens: 200,
@@ -940,7 +979,7 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
     res.json({ undone: true });
   });
 
-  return { guard, replyInThread, tick, securityTick, moderationTick, montageUntil, blockSource, aiReady, phishing };
+  return { detecter, guard, replyInThread, tick, securityTick, moderationTick, montageUntil, blockSource, aiReady, phishing };
 }
 
 module.exports = { MIGRATIONS, register, MONTAGE_FREE, MONTAGE_WEEK, detectTopic, PROBE_RE, INJECT_RE };
