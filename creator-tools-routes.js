@@ -16,7 +16,7 @@ function register({ app, db, requireAuth, optionalViewerId, feedItems, rateLimit
   app.get('/api/my/content/:id/stats', requireAuth, async (req, res) => {
     if (!UUID.test(req.params.id)) return res.status(404).json({ error: 'Publication introuvable.' });
     const c = await db.query(
-      `SELECT c.id, c.title, c.content_type, c.created_at, c.view_count, c.duration_seconds,
+      `SELECT c.id, c.title, c.content_type, c.created_at, (c.view_count + c.read_count) AS view_count, c.duration_seconds,
               (SELECT COUNT(*)::int FROM content_likes WHERE content_id = c.id) AS likes,
               (SELECT COUNT(*)::int FROM content_comments WHERE content_id = c.id) AS comments,
               (SELECT COUNT(*)::int FROM content_reposts WHERE content_id = c.id) AS reposts,
@@ -30,7 +30,7 @@ function register({ app, db, requireAuth, optionalViewerId, feedItems, rateLimit
     const rows = await db.all(
       `SELECT to_char(d.day, 'YYYY-MM-DD') AS day, COALESCE(v.n, 0)::int AS views
        FROM generate_series(CURRENT_DATE - 13, CURRENT_DATE, interval '1 day') AS d(day)
-       LEFT JOIN (SELECT day, COUNT(*) AS n FROM content_view_log WHERE content_id = $1 AND day >= CURRENT_DATE - 13 GROUP BY day) v ON v.day = d.day::date
+       LEFT JOIN (SELECT day, COUNT(*) AS n FROM (SELECT day FROM content_view_log WHERE content_id = $1 UNION ALL SELECT day FROM content_reads WHERE content_id = $1) x WHERE day >= CURRENT_DATE - 13 GROUP BY day) v ON v.day = d.day::date
        ORDER BY d.day`, [c.id]);
     const last7 = rows.slice(7).reduce((a, r) => a + r.views, 0), prev7 = rows.slice(0, 7).reduce((a, r) => a + r.views, 0);
     const views = Number(c.view_count) || 0;

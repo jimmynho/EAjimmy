@@ -349,6 +349,16 @@ async function runStartupMigrations() {
     // Réponses aux commentaires (un seul niveau) et « J'aime » sur chaque commentaire.
     'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS parent_id UUID REFERENCES content_comments(id) ON DELETE CASCADE',
     'CREATE INDEX IF NOT EXISTS content_comments_parent_idx ON content_comments (parent_id)',
+    // Commentaires avec une image, une animation ou un vocal.
+    'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS media_type TEXT',
+    'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS media_key TEXT',
+    'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS media_seconds INTEGER',
+    // Publications texte lues dans le fil : comptées à part, pour l'affichage seulement (elles n'entrent pas dans la rémunération).
+    'ALTER TABLE content_items ADD COLUMN IF NOT EXISTS read_count INTEGER NOT NULL DEFAULT 0',
+    `CREATE TABLE IF NOT EXISTS content_reads (
+      content_id UUID NOT NULL REFERENCES content_items(id) ON DELETE CASCADE,
+      viewer_key TEXT NOT NULL, day DATE NOT NULL DEFAULT CURRENT_DATE,
+      PRIMARY KEY (content_id, viewer_key, day))`,
     // Téléchargements : fichier marqué « Eaji » + nom de l'auteur, gardé pour les téléchargements suivants.
     ...downloadRoutes.MIGRATIONS,
     // Annonces de l'administration : un message de « l'équipe Eaji » dans Messages (et une carte en haut du fil),
@@ -1865,7 +1875,7 @@ async function popularIds(viewerId, country) {
 async function feedItems(viewerId, country, contentId, onlyIds) {
   const items = await db.all(
     `SELECT c.id, c.title, c.content_type, c.created_at, c.visibility_scope,
-            c.storage_url, c.duration_seconds, c.sale_price, c.sound_content_id, c.ai_generated, c.media_width, c.media_height, c.text_bg, (c.storage_url = '') AS text_only, c.thumb_key, c.light_key, c.allow_download, c.view_count,
+            c.storage_url, c.duration_seconds, c.sale_price, c.sound_content_id, c.ai_generated, c.media_width, c.media_height, c.text_bg, (c.storage_url = '') AS text_only, c.thumb_key, c.light_key, c.allow_download, (c.view_count + c.read_count) AS view_count,
             (SELECT s.title FROM content_items s WHERE s.id = c.sound_content_id) AS sound_title,
             (SELECT scr.name FROM content_items s JOIN creators scr ON scr.id = s.creator_id WHERE s.id = c.sound_content_id) AS sound_creator_name,
             cr.id AS creator_id, cr.name AS creator_name, cr.country_code AS creator_country, cr.photo_url AS creator_photo_key,
@@ -1875,6 +1885,7 @@ async function feedItems(viewerId, country, contentId, onlyIds) {
             (SELECT COUNT(*) FROM content_likes WHERE content_id = c.id) AS like_count,
             (SELECT COUNT(*) FROM content_comments WHERE content_id = c.id) AS comment_count,
             (SELECT COUNT(*)::int FROM content_reposts WHERE content_id = c.id) AS repost_count,
+            (SELECT COUNT(*)::int FROM content_saves WHERE content_id = c.id AND kind = 'favori') AS favorite_count,
             c.imported_from,
             EXISTS (SELECT 1 FROM content_likes l WHERE l.content_id = c.id AND l.creator_id = $2) AS liked,
             EXISTS (SELECT 1 FROM content_saves s WHERE s.content_id = c.id AND s.creator_id = $2 AND s.kind = 'favori') AS is_favorite,
@@ -2007,7 +2018,9 @@ app.get('/api/creators/:id/public', async (req, res) => {
     ? Boolean(await db.query('SELECT 1 FROM follows WHERE follower_id = $1 AND followed_id = $2', [viewerId, creator.id]))
     : false;
   const contents = await db.all(
-    `SELECT id, title, content_type, created_at, duration_seconds, sale_price, creator_id, visibility_scope, storage_url, light_key, media_width, media_height, text_bg, allow_download, thumb_key, view_count,
+    `SELECT id, title, content_type, created_at, duration_seconds, sale_price, creator_id, visibility_scope, storage_url, light_key, media_width, media_height, text_bg, allow_download, thumb_key, (view_count + read_count) AS view_count,
+            (SELECT COUNT(*)::int FROM content_reposts WHERE content_id = content_items.id) AS repost_count,
+            (SELECT COUNT(*)::int FROM content_saves WHERE content_id = content_items.id AND kind = 'favori') AS favorite_count,
             $4::boolean AS creator_monetized,
             (SELECT COUNT(*) FROM content_likes WHERE content_id = content_items.id) AS like_count,
             (SELECT COUNT(*) FROM content_comments WHERE content_id = content_items.id) AS comment_count
@@ -2047,7 +2060,7 @@ app.get('/api/creators/:id/public', async (req, res) => {
         const a = access.get(c.id);
         out.push({ id: c.id, title: c.title, content_type: c.content_type, created_at: c.created_at, visibility_scope: c.visibility_scope,
                    duration_seconds: c.duration_seconds, price: a.price, for_sale: a.forSale, locked: a.locked,
-                   like_count: c.like_count, comment_count: c.comment_count, creator_monetized: c.creator_monetized, text_bg: c.text_bg, text_only: c.storage_url === '', allow_download: c.allow_download,
+                   like_count: c.like_count, comment_count: c.comment_count, repost_count: c.repost_count, favorite_count: c.favorite_count, creator_monetized: c.creator_monetized, text_bg: c.text_bg, text_only: c.storage_url === '', allow_download: c.allow_download,
                    view_count: Number(c.view_count) || 0, thumbUrl: c.thumb_key ? await createDownloadUrl(c.thumb_key).catch(() => null) : null,
                    creator_earns: Boolean(c.creator_monetized && creatorPremium),
                    fileUrl: a.locked ? null : await createDownloadUrl(c.storage_url).catch(() => null),
@@ -2079,6 +2092,20 @@ app.post('/api/content/:id/view', async (req, res) => {
     [req.params.id, viewerKey, viewerId, req.deviceKey || null, req.netKey || null]);
   if (fresh) await db.query('UPDATE content_items SET view_count = view_count + 1 WHERE id = $1', [req.params.id]);
   res.json({ counted: Boolean(fresh) });
+});
+
+// Publication texte lue dans le fil : une lecture par personne et par jour, à part des vues rémunérées (affichage seulement).
+app.post('/api/content/:id/read', async (req, res) => {
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.json({ counted: false });
+  let viewerId = null;
+  const token = req.headers.authorization?.replace('Bearer ', '');
+  if (token) { try { viewerId = verifySessionToken(token); } catch { /* visiteur non connecté */ } }
+  const viewerKey = viewerId ? `u:${viewerId}` : `ip:${crypto.createHash('sha256').update(`eaji-vue:${req.ip}`).digest('hex').slice(0, 32)}`;
+  const read = await db.query(
+    `INSERT INTO content_reads (content_id, viewer_key) SELECT id, $2 FROM content_items WHERE id = $1 AND status = 'actif' AND storage_url = '' AND creator_id IS DISTINCT FROM $3
+     ON CONFLICT DO NOTHING RETURNING content_id`, [req.params.id, viewerKey, viewerId]);
+  if (read) await db.query('UPDATE content_items SET read_count = read_count + 1 WHERE id = $1', [req.params.id]);
+  res.json({ counted: Boolean(read) });
 });
 
 // J'aime reçus : chaque j'aime enregistré sur mes publications encore en ligne (une personne = un j'aime par publication).
@@ -2117,18 +2144,28 @@ app.delete('/api/content/:id/like', requireAuth, async (req, res) => {
   res.json({ liked: false });
 });
 
+// Commentaires : une image (ou un GIF), un vocal, ou une animation de la liste ci-dessous (même liste dans l'application).
+const COMMENT_ANIMS = { rire: '😂', coeur: '❤️', feu: '🔥', bravo: '👏', fete: '🎉', danse: '💃', wow: '😮', pleure: '😭', force: '💪', pouce: '👍', etoile: '⭐', fusee: '🚀', roi: '👑', merci: '🙏', bisou: '😘', cent: '💯' };
+const COMMENT_MEDIA_LABEL = { image: '📷 Image', audio: '🎤 Message vocal' };
+async function commentMedia(c) {
+  if (c.media_type === 'anim') c.media_anim = c.media_key;
+  else if (c.media_type) c.media_url = await createDownloadUrl(c.media_key).catch(() => null);
+  delete c.media_key;
+  return c;
+}
 app.get('/api/content/:id/comments', async (req, res) => {
   // Connecté ou pas : la session sert seulement à savoir quels commentaires on a déjà aimés.
   const v = optionalViewerId(req);
   const me = /^[0-9a-f-]{36}$/i.test(String(v || '')) ? v : null;
   const comments = await db.all(
-    `SELECT cc.id, cc.text, cc.created_at, cc.creator_id, cr.name AS creator_name, cc.parent_id,
+    `SELECT cc.id, cc.text, cc.created_at, cc.creator_id, cr.name AS creator_name, cc.parent_id, cc.media_type, cc.media_key, cc.media_seconds,
             (SELECT COUNT(*)::int FROM comment_likes l WHERE l.comment_id = cc.id) AS like_count,
             ($2::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM comment_likes l WHERE l.comment_id = cc.id AND l.creator_id = $2::uuid)) AS liked_by_me
      FROM content_comments cc JOIN creators cr ON cr.id = cc.creator_id
      WHERE cc.content_id = $1 ORDER BY cc.created_at ASC`,
     [req.params.id, me]
   );
+  for (const c of comments) await commentMedia(c);
   res.json({ comments });
 });
 
@@ -2151,8 +2188,23 @@ app.delete('/api/comments/:commentId/like', requireAuth, async (req, res) => {
 });
 
 app.post('/api/content/:id/comments', requireAuth, async (req, res) => {
-  const { text } = req.body;
-  if (!text || !String(text).trim()) return res.status(400).json({ error: 'Commentaire vide.' });
+  const text = String(req.body.text || '').trim().slice(0, 5000);
+  const media = { type: null, key: null, seconds: null };
+  if (req.body.mediaType) {
+    const type = String(req.body.mediaType), key = String(req.body.mediaKey || '');
+    if (type === 'anim') {
+      if (!Object.prototype.hasOwnProperty.call(COMMENT_ANIMS, key)) return res.status(400).json({ error: 'Animation inconnue.' });
+    } else if (type === 'image' || type === 'audio') {
+      const ok = type === 'image' ? /\.(jpe?g|png|gif|webp)$/i : /\.(webm|ogg|m4a|mp4|mp3|aac)$/i;
+      // Le fichier doit avoir été envoyé par cette personne.
+      if (!key.startsWith(`${req.creatorId}/`) || key.includes('..') || key.length > 300 || !ok.test(key)) return res.status(403).json({ error: 'Fichier non autorisé.' });
+      // Une image passe la même vérification (nudité) que les publications, sur le téléphone, avant l'envoi.
+      if (type === 'image' && req.body.safetyCheck !== 'ok') return res.status(400).json({ error: "Cette image n'a pas pu être vérifiée." });
+    } else return res.status(400).json({ error: 'Type de commentaire inconnu.' });
+    media.type = type; media.key = key;
+    if (type === 'audio') media.seconds = Math.max(1, Math.min(120, Math.round(Number(req.body.mediaSeconds) || 1)));
+  }
+  if (!text && !media.type) return res.status(400).json({ error: 'Commentaire vide.' });
   const target = await db.query('SELECT creator_id FROM content_items WHERE id = $1', [req.params.id]);
   if (!target) return res.status(404).json({ error: 'Contenu introuvable.' });
   if (await isBlockedBetween(req.creatorId, target.creator_id)) return res.status(403).json({ error: 'Tu ne peux pas commenter ce contenu.' });
@@ -2168,17 +2220,18 @@ app.post('/api/content/:id/comments', requireAuth, async (req, res) => {
     parentId = parent.parent_id || parent.id;
   }
   const comment = await db.query(
-    'INSERT INTO content_comments (content_id, creator_id, text, parent_id) VALUES ($1, $2, $3, $4) RETURNING id',
-    [req.params.id, req.creatorId, text, parentId]
+    'INSERT INTO content_comments (content_id, creator_id, text, parent_id, media_type, media_key, media_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
+    [req.params.id, req.creatorId, text, parentId, media.type, media.key, media.seconds]
   );
   if (parent && parent.creator_id !== req.creatorId) {
     const who = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]).catch(() => null);
     const name = (who && who.name) || 'Quelqu\'un';
-    const extrait = String(text).trim().slice(0, 80);
+    const extrait = text.slice(0, 80) || (media.type === 'anim' ? COMMENT_ANIMS[media.key] : COMMENT_MEDIA_LABEL[media.type]) || '';
     notify(parent.creator_id, 'commentaire', `💬 ${name} a répondu à ton commentaire : « ${extrait} »`, `post:${req.params.id}`,
       { from: req.creatorId, title: `💬 ${name}`, body: `A répondu à ton commentaire : ${extrait}` }).catch(() => {});
   }
-  res.status(201).json({ commentId: comment.id, parentId });
+  const mediaUrl = media.type && media.type !== 'anim' ? await createDownloadUrl(media.key).catch(() => null) : undefined;
+  res.status(201).json({ commentId: comment.id, parentId, mediaUrl });
 });
 
 // Supprimer son propre commentaire (sans supprimer son compte).
@@ -2450,7 +2503,7 @@ async function parseSalePrice(raw, creatorId) {
 
 app.get('/api/my/content', requireAuth, async (req, res) => {
   const items = await db.all(
-    `SELECT c.id, c.title, c.content_type, c.visibility_scope, c.created_at, c.view_count, c.duration_seconds, c.sale_price, c.ai_generated,
+    `SELECT c.id, c.title, c.content_type, c.visibility_scope, c.created_at, (c.view_count + c.read_count) AS view_count, c.duration_seconds, c.sale_price, c.ai_generated,
             c.text_bg, (c.storage_url = '') AS text_only, (c.thumb_key IS NOT NULL) AS has_thumb, c.storage_url, c.media_width, c.media_height, c.allow_download,
             (SELECT COUNT(*)::int FROM content_access WHERE content_id = c.id) AS sales_count,
             (SELECT COUNT(*)::int FROM content_likes WHERE content_id = c.id) AS like_count

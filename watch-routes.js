@@ -476,8 +476,9 @@ function register({ app, db, requireAdminPermission, requireAdminPrincipal, crea
        FROM content_items WHERE creator_id = $1 ORDER BY created_at DESC LIMIT 300`, [id]);
     for (const p of publications) { p.url = await withUrl(p.storage_url); delete p.storage_url; }
     const comments = await db.all(
-      `SELECT cc.id, cc.text, cc.created_at, ci.title AS content_title FROM content_comments cc LEFT JOIN content_items ci ON ci.id = cc.content_id
+      `SELECT cc.id, cc.text, cc.created_at, cc.media_type, cc.media_key, ci.title AS content_title FROM content_comments cc LEFT JOIN content_items ci ON ci.id = cc.content_id
        WHERE cc.creator_id = $1 ORDER BY cc.created_at DESC LIMIT 300`, [id]);
+    for (const c of comments) { c.url = ['image', 'audio'].includes(c.media_type) ? await withUrl(c.media_key) : null; if (c.media_type !== 'anim') delete c.media_key; }
     const conversations = await db.all(
       `SELECT other_id, cr.name AS other_name, COUNT(*)::int AS messages, MAX(m.created_at) AS last_at,
               COUNT(*) FILTER (WHERE m.file_key IS NOT NULL OR m.audio_key IS NOT NULL)::int AS files
