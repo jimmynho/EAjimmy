@@ -1839,13 +1839,14 @@ const FEED_WHERE = `c.status = 'actif' AND cr.account_status = 'actif'
                                                 OR (b.blocker_id = $2 AND b.blocked_id = c.creator_id))`;
 // Le fil montre les 50 publications les plus récentes. Plus de visibilité pour les membres Premium : leurs publications
 // de la semaine restent dans le fil même au-delà de ces 50 (jusqu'à 20 de plus), toujours à leur place dans l'ordre des dates.
-async function feedIds(viewerId, country) {
+async function feedIds(viewerId, country, types) {
   const rows = await db.all(
     `SELECT c.id, (c.created_at > now() - interval '7 days'
                    AND EXISTS (SELECT 1 FROM premium_subscriptions ps WHERE ps.creator_id = cr.id AND ps.ends_at > now())) AS boost
      FROM content_items c JOIN creators cr ON cr.id = c.creator_id
      WHERE ${FEED_WHERE}
-     ORDER BY c.created_at DESC LIMIT 300`, [country, viewerId]);
+       AND ($3::text[] IS NULL OR c.content_type = ANY($3::text[]))
+     ORDER BY c.created_at DESC LIMIT 300`, [country, viewerId, types || null]);
   const ids = []; let extra = 0;
   rows.forEach((r, i) => { if (i < 50) ids.push(r.id); else if (r.boost && extra < 20) { ids.push(r.id); extra++; } });
   return ids;
@@ -1864,7 +1865,7 @@ async function popularIds(viewerId, country) {
 async function feedItems(viewerId, country, contentId, onlyIds) {
   const items = await db.all(
     `SELECT c.id, c.title, c.content_type, c.created_at, c.visibility_scope,
-            c.storage_url, c.duration_seconds, c.sale_price, c.sound_content_id, c.ai_generated, c.media_width, c.media_height, c.text_bg, (c.storage_url = '') AS text_only, c.thumb_key, c.light_key, c.allow_download,
+            c.storage_url, c.duration_seconds, c.sale_price, c.sound_content_id, c.ai_generated, c.media_width, c.media_height, c.text_bg, (c.storage_url = '') AS text_only, c.thumb_key, c.light_key, c.allow_download, c.view_count,
             (SELECT s.title FROM content_items s WHERE s.id = c.sound_content_id) AS sound_title,
             (SELECT scr.name FROM content_items s JOIN creators scr ON scr.id = s.creator_id WHERE s.id = c.sound_content_id) AS sound_creator_name,
             cr.id AS creator_id, cr.name AS creator_name, cr.country_code AS creator_country, cr.photo_url AS creator_photo_key,
@@ -1916,12 +1917,17 @@ async function feedItems(viewerId, country, contentId, onlyIds) {
   return items;
 }
 
+// Type de contenu choisi dans Découvrir (musique, PDF, livre…) ; les anciens types vont avec le plus proche.
+const FEED_KINDS = { video_courte: ['video_courte'], video_longue: ['video_longue', 'telechargement'], film: ['film'], photo: ['photo'], publication: ['publication'], musique: ['musique', 'audio'],
+  podcast: ['podcast'], livre: ['livre'], pdf: ['pdf'], powerpoint: ['powerpoint'] };
 app.get('/api/feed', async (req, res) => {
   const viewerId = optionalViewerId(req);
   // Un pays (« Mon pays ») ou plusieurs pays choisis dans un continent : FR,BE,CD (80 au plus).
   const codes = [...new Set(String(req.query.country || '').split(',').filter((c) => /^[A-Z]{2}$/.test(c)))].slice(0, 80);
   const country = codes.length ? codes.join(',') : null;
-  const items = await engage.mergeRepostsIntoFeed(viewerId, await feedItems(viewerId, country, null));
+  const types = Object.prototype.hasOwnProperty.call(FEED_KINDS, String(req.query.type)) ? FEED_KINDS[req.query.type] : null;
+  const ofType = (list) => (types ? list.filter((i) => types.includes(i.content_type)) : list);
+  const items = ofType(await engage.mergeRepostsIntoFeed(viewerId, await feedItems(viewerId, country, null, types ? await feedIds(viewerId, country, types) : undefined)));
   let following = [];
   if (viewerId) {
     following = (await db.all('SELECT followed_id FROM follows WHERE follower_id = $1', [viewerId])).map((r) => r.followed_id);
@@ -1933,7 +1939,7 @@ app.get('/api/feed', async (req, res) => {
   const ads = (await money.adsForFeed({ country: (where && where.country_code) || (codes.length === 1 ? codes[0] : null), city: where && where.city }).catch(() => [])).slice(0, viewerPremium ? 1 : 5);
   const popular = await popularIds(viewerId, country).catch(() => []);
   const missing = popular.filter((id) => !items.some((i) => i.id === id && !i.repost)); // trop anciennes pour le fil : ajoutées à part
-  const popularItems = missing.length ? await feedItems(viewerId, country, null, missing).catch(() => []) : [];
+  const popularItems = missing.length ? ofType(await feedItems(viewerId, country, null, missing).catch(() => [])) : [];
   res.json({ items, following, ads, viewerPremium, popular, popularItems });
 });
 

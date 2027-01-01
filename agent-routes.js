@@ -137,13 +137,13 @@ const KB = [
   { id: 'retrait', k: ['retrait', 'retirer', 'gains', 'withdraw', 'versement', 'remuneration', 'payout', 'solde'],
     fn: (c) => withdrawalAnswer(c) },
   { id: 'premium', k: ['premium', 'essai', 'trial', 'badge'],
-    a: "Le Premium coûte 10 $ par mois, 20 $ pour 3 mois ou 100 $ pour un an. L'essai Premium à 2 $ le premier mois est possible une seule fois, pour un compte qui n'a jamais eu le Premium. Abonne-toi dans l'onglet Paiements." },
+    a: "Le Premium coûte 10 $ par mois, 20 $ pour 3 mois ou 100 $ pour un an. L'essai Premium à 2 $ le premier mois est possible une seule fois, pour un compte qui n'a jamais eu le Premium. Abonne-toi dans l'onglet Solde." },
   { id: 'monetisation', k: ['monetis', 'gagner', 'earn', '1000 abonnes', '1 000', 'remunere', 'payer les createurs'],
     a: "Pour être payé sur tes contenus, il faut avoir au moins 1 000 abonnés et 1 000 vues, avoir le Premium, et habiter un pays où la monétisation est ouverte (Afrique, Caraïbes et pays en développement). Avec le compte gratuit, tu reçois déjà les cadeaux de tes lives." },
   { id: 'montage', k: ['montage', 'monter', 'editer', 'video ia', 'editeur', 'montage ia'],
     a: `L'éditeur (filtres, musique, voix off, textes) est gratuit. Le « Montage IA » d'Eajimmy AI fait tout seul tous les montages : photos, vidéos, musique, voix off, texte en image, texte en vidéo avec voix off et musique. Compte gratuit : 2 montages par semaine ; Premium : 5 par semaine. Montages jusqu'à 1 min 30, ou jusqu'à 3 minutes avec l'abonnement Montage : 10 montages par jour, jusqu'à 50 au total pour 1 mois (10 $), 200 pour 3 mois (30 $) ou 1 000 pour un an (100 $). Pour toutes les autres questions (même hors de l'application), utilise « Discuter avec Eajimmy AI » dans l'Accueil. Ouvre l'onglet Accueil → « Eajimmy AI », ou Contenu → « 🤖 Montage IA ».` },
   { id: 'publicite', k: ['publicite', 'annonce', 'pub', 'sponsor', 'entreprise', 'advert'],
-    a: "Pour faire de la publicité : Contenu → « Publicité pour entreprises ». Tu choisis où la montrer (une ville, un pays, un continent ou partout), la durée (7 jours 10 $, 30 jours 30 $, 90 jours 75 $), puis tu ajoutes ta bannière ou ta vidéo." },
+    a: "Pour faire de la publicité : Publier → « Publicité pour entreprises ». Tu choisis où la montrer (une ville, un pays, un continent ou partout), la durée (7 jours 10 $, 30 jours 30 $, 90 jours 75 $), puis tu ajoutes ta bannière ou ta vidéo." },
   { id: 'photo_parle', k: ['photo qui parle', 'photo parle', 'faire parler', 'parler ma photo', 'talking photo', 'avatar'],
     a: "Dans l'Accueil → Eajimmy AI → « 🗣️ Photo qui parle » : choisis ta vraie photo (elle n'est pas retouchée), touche la bouche si besoin, choisis la langue et la voix (voix automatique, ta propre voix enregistrée — idéal pour le lingala — ou un fichier audio), écris le texte, puis « Créer la vidéo ». La tête et les lèvres bougent au rythme de la voix, avec des sous-titres. Gratuit : 2 par jour, 1 minute chacune. Avec l'abonnement Eajimmy AI : sans limite, jusqu'à 3 minutes, et la version réaliste aux lèvres synchronisées quand elle est activée. Utilise seulement ta photo ou celle d'une personne qui est d'accord. La vidéo publiée est marquée « créée par IA » et n'est pas rémunérée." },
   { id: 'experts', k: ['domaine expert', 'domaines experts', 'sante', 'medecin', 'maladie', 'hydro', 'turbine', 'tours par minute', 'agriculture', 'agronom', 'recherche scientifique', 'technologie'],
@@ -165,16 +165,16 @@ const STATUS_FR = { en_attente: 'en attente de confirmation', confirme: 'confirm
 function paymentAnswer(c) {
   if (!c) return "Connecte-toi d'abord : je pourrai alors regarder tes paiements. En général : après avoir choisi mobile money, valide la demande qui arrive sur ton téléphone avec ton code PIN. Le paiement est confirmé en quelques minutes.";
   const p = c.payments && c.payments[0];
-  if (!p) return "Je ne vois aucun paiement sur ton compte pour le moment. Pour payer : onglet Paiements, choisis ce que tu veux (Premium, publicité…), puis mobile money, carte ou PayPal.";
+  if (!p) return "Je ne vois aucun paiement sur ton compte pour le moment. Pour payer : onglet Solde, choisis ce que tu veux (Premium, publicité…), puis mobile money, carte ou PayPal.";
   const what = `${p.label} (${p.amount} $, réf. ${p.reference}, le ${p.date})`;
   if (p.status === 'confirme') return `Ton dernier paiement est bien confirmé : ${what}. Si quelque chose ne s'est pas activé, dis-le-moi et je préviens l'équipe.`;
   if (p.status === 'en_attente') return `Ton dernier paiement est encore en attente de confirmation : ${what}. Sur mobile money, il faut valider la demande reçue sur ton téléphone avec ton code PIN. Si ton argent a été retiré mais que le paiement reste en attente plus de 30 minutes, je transmets à l'équipe pour vérifier.`;
-  return `Ton dernier paiement n'a pas abouti (${STATUS_FR[p.status] || p.status}) : ${what}. Tu peux réessayer depuis l'onglet Paiements. Si ton argent a été retiré quand même, je transmets à l'équipe avec la référence.`;
+  return `Ton dernier paiement n'a pas abouti (${STATUS_FR[p.status] || p.status}) : ${what}. Tu peux réessayer depuis l'onglet Solde. Si ton argent a été retiré quand même, je transmets à l'équipe avec la référence.`;
 }
 function withdrawalAnswer(c) {
-  if (!c) return "Connecte-toi d'abord : je pourrai voir tes demandes de retrait. Tes gains se trouvent dans l'onglet Paiements, avec le bouton pour demander un retrait vers ton mobile money.";
+  if (!c) return "Connecte-toi d'abord : je pourrai voir tes demandes de retrait. Tes gains se trouvent dans l'onglet Solde, avec le bouton pour demander un retrait vers ton mobile money.";
   const w = c.withdrawals && c.withdrawals[0];
-  if (!w) return "Tes gains se trouvent dans l'onglet Paiements (« Mes gains »). Tu peux y demander un retrait vers ton mobile money ; la demande est vérifiée puis envoyée.";
+  if (!w) return "Tes gains se trouvent dans l'onglet Solde (« Mes gains »). Tu peux y demander un retrait vers ton mobile money ; la demande est vérifiée puis envoyée.";
   const st = { en_attente: 'en cours de vérification', paye: 'payée', refuse: 'refusée' }[w.status] || w.status;
   if (w.status === 'en_attente' && w.holdUntil) return `Ta dernière demande de retrait (${w.amount} $, le ${w.date}) est en attente de sécurité jusqu'au ${w.holdUntil} : ton numéro de retrait a été changé ou la demande vient d'un nouvel appareil. C'est une protection contre le piratage. Si ce n'est pas toi, va dans Paiements et appuie sur « Ce n'est pas moi » depuis ton téléphone habituel.`;
   return `Ta dernière demande de retrait (${w.amount} $, le ${w.date}) est ${st}.${w.status === 'refuse' ? ' Si tu ne comprends pas pourquoi, je transmets à l\'équipe.' : ''}`;
@@ -485,7 +485,7 @@ function register({ app, db, security, notify = async () => {}, notifyAdmins = a
     + `Si tu ne peux pas résoudre le problème, ou si la personne demande un humain, termine ta réponse par la balise [EQUIPE] (elle ne sera pas montrée). `
     + `Contact de l'administrateur : WhatsApp ${WHATSAPP}.\n\nConnaissances :\n`
     + KB.filter((e) => e.a).map((e) => `- ${e.a}`).join('\n')
-    + `\n- Paiements : mobile money (valider avec le code PIN sur le téléphone), carte ou PayPal, depuis l'onglet Paiements.`
+    + `\n- Paiements : mobile money (valider avec le code PIN sur le téléphone), carte ou PayPal, depuis l'onglet Solde.`
     + `\n\nCompte de la personne (données réelles, ne pas les répéter inutilement) : ${ctx ? JSON.stringify(ctx) : 'non connectée'}`;
 
   async function answer(messages, ctx) {
