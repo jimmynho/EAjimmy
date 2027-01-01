@@ -26,7 +26,7 @@ const MIGRATIONS = [
      PRIMARY KEY (status_id, viewer_id))`,
 ];
 
-function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, notify, STORAGE_CONNECTED, watch }) {
+function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, messagesClosed = async () => false, MESSAGES_OFF = '', notify, STORAGE_CONNECTED, watch }) {
   // Effacement automatique après 35 heures (les statuts expirés ne sont plus jamais renvoyés).
   const clean = setInterval(() => {
     db.query("DELETE FROM statuses WHERE expires_at < now() - interval '30 days'").catch(() => {});
@@ -134,6 +134,7 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
     if (!st) return res.status(404).json({ error: 'Ce statut n\'est plus disponible.' });
     if (st.creator_id === req.creatorId) return res.status(400).json({ error: 'Tu ne peux pas t\'écrire à toi-même.' });
     if (await isBlockedBetween(req.creatorId, st.creator_id)) return res.status(403).json({ error: 'Tu ne peux pas écrire à ce compte.' });
+    if (await messagesClosed(req.creatorId, st.creator_id)) return res.status(403).json({ error: MESSAGES_OFF });
     const what = st.kind === 'texte' ? `« ${String(st.text || '').slice(0, 60)} »` : st.kind === 'photo' ? '📷 photo' : '🎥 vidéo';
     const full = `↩️ Réponse à ton statut (${what}) : ${text}`;
     const m = await db.query('INSERT INTO direct_messages (sender_id, recipient_id, text) VALUES ($1, $2, $3) RETURNING id', [req.creatorId, st.creator_id, full]);

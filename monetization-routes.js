@@ -652,7 +652,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
     const sent = await db.all(
       `INSERT INTO direct_messages (sender_id, recipient_id, text)
        SELECT $1, f.follower_id, $2 FROM follows f
-       JOIN creators cr ON cr.id = f.follower_id AND cr.account_status = 'actif'
+       JOIN creators cr ON cr.id = f.follower_id AND cr.account_status = 'actif' AND cr.messages_off_at IS NULL
        WHERE f.followed_id = $1
          AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = $1 AND b.blocked_id = f.follower_id)
                                                   OR (b.blocker_id = f.follower_id AND b.blocked_id = $1))

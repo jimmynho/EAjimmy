@@ -36,7 +36,7 @@ function progress(call, me, query) {
   return out;
 }
 
-function register({ app, db, requireAuth, rateLimit, isBlockedBetween, push, fcm, maxPeople = 8 }) {
+function register({ app, db, requireAuth, rateLimit, isBlockedBetween, callsClosed = async () => false, push, fcm, maxPeople = 8 }) {
   const checkId = (req, res, next) => (UUID_RE.test(req.params.id) ? next() : res.status(400).json({ error: 'Appel invalide.' }));
   const sdpOk = (s) => typeof s === 'string' && s.startsWith('v=0') && s.length < 60000;
 
@@ -113,6 +113,7 @@ function register({ app, db, requireAuth, rateLimit, isBlockedBetween, push, fcm
     const others = await present(conf, req.creatorId);
     if (others.some((p) => p.id === who)) return res.status(409).json({ error: `${target.name} est déjà dans l'appel.` });
     if (await blockedWithAnyone(who, [{ id: req.creatorId }, ...others])) return res.status(403).json({ error: `${target.name} ne peut pas être ajouté(e) à cet appel.` });
+    if (await callsClosed(req.creatorId, who)) return res.status(403).json({ error: "Ce compte ne reçoit pas d'appels." });
     await db.query("UPDATE calls SET status = 'missed', updated_at = now() WHERE status = 'ringing' AND created_at < now() - interval '60 seconds'");
     const ringing = await db.all("SELECT callee_id FROM calls WHERE conf_id = $1 AND status = 'ringing'", [conf]);
     if (ringing.some((c) => c.callee_id === who)) return res.json({ ringing: true });

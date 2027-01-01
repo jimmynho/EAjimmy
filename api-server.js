@@ -355,8 +355,14 @@ async function runStartupMigrations() {
       position SMALLINT NOT NULL, storage_key TEXT NOT NULL, name TEXT, file_size_bytes BIGINT, duration_seconds INTEGER,
       width INTEGER, height INTEGER, thumb_key TEXT, dl_key TEXT, dl_mark TEXT,
       PRIMARY KEY (content_id, position))`,
-    // Nombre d'abonnés : montré sur la page de chaque compte ; chacun peut encore le cacher. La liste des abonnés, elle, garde son réglage d'avant.
+    // Nombre d'abonnés : montré sur la page de chaque compte ; chacun peut encore le cacher.
     'ALTER TABLE creators ADD COLUMN IF NOT EXISTS subscriber_count_hidden BOOLEAN NOT NULL DEFAULT FALSE',
+    // Choix de chacun dans son profil : liste de ses abonnés fermée, messages privés fermés, appels fermés (date = depuis quand).
+    'ALTER TABLE creators ADD COLUMN IF NOT EXISTS followers_hidden BOOLEAN NOT NULL DEFAULT FALSE',
+    'ALTER TABLE creators ADD COLUMN IF NOT EXISTS messages_off_at TIMESTAMPTZ',
+    'ALTER TABLE creators ADD COLUMN IF NOT EXISTS calls_off_at TIMESTAMPTZ',
+    // Choisi au moment de publier : cette publication peut être commentée ou pas.
+    'ALTER TABLE content_items ADD COLUMN IF NOT EXISTS comments_off BOOLEAN NOT NULL DEFAULT FALSE',
     // Commentaires avec une image, une animation ou un vocal.
     'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS media_type TEXT',
     'ALTER TABLE content_comments ADD COLUMN IF NOT EXISTS media_key TEXT',
@@ -517,6 +523,21 @@ function optionalViewerId(req) {
 }
 
 // Vrai si l'un des deux a bloqué l'autre.
+// Messages privés (ou appels) désactivés par la personne « to ». Seules les personnes qu'elle contacte elle-même ensuite peuvent
+// lui répondre (un message envoyé à tous ses abonnés d'un coup ne compte pas). Zando et Entrepreneurs gardent leurs propres messages.
+const MESSAGES_OFF = 'Ce compte ne reçoit pas de messages privés.', CALLS_OFF = "Ce compte ne reçoit pas d'appels.";
+const unId = (v) => (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v || '')) ? String(v) : null);
+async function messagesClosed(from, to) {
+  return Boolean(unId(to) && await db.query(
+    `SELECT 1 FROM creators c WHERE c.id = $2::uuid AND c.messages_off_at IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM direct_messages m WHERE m.sender_id = c.id AND m.recipient_id = $1::uuid AND m.space IS NULL AND m.created_at > c.messages_off_at
+         AND NOT EXISTS (SELECT 1 FROM business_broadcasts b WHERE b.creator_id = c.id AND b.text = m.text))`, [unId(from), unId(to)]));
+}
+async function callsClosed(from, to) {
+  return Boolean(unId(to) && await db.query(
+    `SELECT 1 FROM creators c WHERE c.id = $2::uuid AND c.calls_off_at IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM calls k WHERE k.caller_id = c.id AND k.callee_id = $1::uuid AND k.space IS NULL AND k.created_at > c.calls_off_at)`, [unId(from), unId(to)]));
+}
 async function isBlockedBetween(a, b) {
   if (!a || !b) return false;
   const row = await db.query(
@@ -1309,6 +1330,9 @@ app.get('/api/creators/:id', requireAuth, async (req, res) => {
     publicProfile.giftCurrency = creator.gift_currency;
     publicProfile.profileVisibility = creator.profile_visibility;
     publicProfile.subscriberCountPublic = !creator.subscriber_count_hidden;
+    publicProfile.followersListPublic = !creator.followers_hidden;
+    publicProfile.allowMessages = !creator.messages_off_at;
+    publicProfile.allowCalls = !creator.calls_off_at;
     publicProfile.premiumUntil = await money.premiumUntil(creator.id);
     publicProfile.monetized = isMonetizedCreator(creator.country_code, creator.phone);
     publicProfile.monetizationReason = monetizationReason(creator.country_code, creator.phone);
@@ -1326,7 +1350,15 @@ app.patch('/api/creators/me/visibility', requireAuth, async (req, res) => {
     'UPDATE creators SET profile_visibility = COALESCE($1, profile_visibility), subscriber_count_public = COALESCE($2, subscriber_count_public), subscriber_count_hidden = COALESCE(NOT $2::boolean, subscriber_count_hidden) WHERE id = $3',
     [profileVisibility, subscriberCountPublic, req.creatorId]
   );
-  res.json({ updated: true });
+  // Liste de mes abonnés, messages privés, appels : ouverts ou fermés. La réponse dit ce qui est vraiment enregistré.
+  const choix = (v) => (typeof v === 'boolean' ? v : null);
+  const now = await db.query(
+    `UPDATE creators SET followers_hidden = COALESCE(NOT $2::boolean, followers_hidden),
+            messages_off_at = CASE WHEN $3::boolean IS NULL THEN messages_off_at WHEN $3::boolean THEN NULL ELSE COALESCE(messages_off_at, now()) END,
+            calls_off_at = CASE WHEN $4::boolean IS NULL THEN calls_off_at WHEN $4::boolean THEN NULL ELSE COALESCE(calls_off_at, now()) END
+     WHERE id = $1 RETURNING followers_hidden, messages_off_at, calls_off_at`,
+    [req.creatorId, choix(req.body.followersListPublic), choix(req.body.allowMessages), choix(req.body.allowCalls)]);
+  res.json({ updated: true, followersListPublic: !now.followers_hidden, allowMessages: !now.messages_off_at, allowCalls: !now.calls_off_at });
 });
 
 // Changement de mot de passe : exige l'ancien mot de passe avant d'accepter le nouveau.
@@ -1599,13 +1631,13 @@ app.post('/api/content', requireAuth, async (req, res) => {
     if (already) return res.status(200).json({ contentId: already.id, status: already.status, duplicate: true });
   }
   const content = await db.query(
-    `INSERT INTO content_items (creator_id, content_type, title, storage_url, file_size_bytes, visibility_scope, duration_seconds, sale_price, status, sound_content_id, ai_generated, ai_source, client_ref, allow_download)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+    `INSERT INTO content_items (creator_id, content_type, title, storage_url, file_size_bytes, visibility_scope, duration_seconds, sale_price, status, sound_content_id, ai_generated, ai_source, client_ref, allow_download, comments_off)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
      ON CONFLICT (creator_id, client_ref) WHERE client_ref IS NOT NULL DO NOTHING RETURNING id, status`,
     [req.creatorId, contentType, title, storageUrl, fileSizeBytes || null, visibilityScope || 'public', durationSeconds, sale.skip ? null : sale.value,
      // Détection de nudité impossible sur le téléphone (pas de réseau…) : la publication attend l'équipe Eaji.
      !textOnly && req.body.safetyCheck === 'non_verifie' ? 'en_revue' : 'actif', soundId,
-     aiMarkers.length > 0, aiMarkers.length ? `Marque IA dans le fichier : ${aiMarkers.join(', ')}` : null, clientRef, req.body.allowDownload !== false]
+     aiMarkers.length > 0, aiMarkers.length ? `Marque IA dans le fichier : ${aiMarkers.join(', ')}` : null, clientRef, req.body.allowDownload !== false, req.body.allowComments === false]
   );
   if (!content) { // le même envoi est arrivé en même temps par un autre chemin : un seul est gardé
     const same = await db.query('SELECT id, status FROM content_items WHERE creator_id = $1 AND client_ref = $2', [req.creatorId, clientRef]);
@@ -1930,7 +1962,7 @@ async function popularIds(viewerId, country) {
 async function feedItems(viewerId, country, contentId, onlyIds) {
   const items = await db.all(
     `SELECT c.id, c.title, c.content_type, c.created_at, c.visibility_scope,
-            c.storage_url, c.duration_seconds, c.sale_price, c.sound_content_id, c.ai_generated, c.media_width, c.media_height, c.text_bg, (c.storage_url = '') AS text_only, c.thumb_key, c.light_key, c.allow_download, (c.view_count + c.read_count) AS view_count,
+            c.storage_url, c.duration_seconds, c.sale_price, c.sound_content_id, c.ai_generated, c.media_width, c.media_height, c.text_bg, (c.storage_url = '') AS text_only, c.thumb_key, c.light_key, c.allow_download, c.comments_off, cr.messages_off_at IS NOT NULL AS creator_messages_off, (c.view_count + c.read_count) AS view_count,
             (SELECT s.title FROM content_items s WHERE s.id = c.sound_content_id) AS sound_title,
             (SELECT scr.name FROM content_items s JOIN creators scr ON scr.id = s.creator_id WHERE s.id = c.sound_content_id) AS sound_creator_name,
             cr.id AS creator_id, cr.name AS creator_name, cr.country_code AS creator_country, cr.photo_url AS creator_photo_key,
@@ -2031,9 +2063,10 @@ app.post('/api/content/:id/share', requireAuth, async (req, res) => {
   if (creators.length + groups.length > 50) return res.status(400).json({ error: '50 destinataires au maximum.' });
   const text = String(req.body.text || '').trim().slice(0, 1000);
   const me = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
-  let sent = 0;
+  let sent = 0, closed = 0;
   for (const to of creators) {
     if (await isBlockedBetween(req.creatorId, to)) continue;
+    if (await messagesClosed(req.creatorId, to)) { closed++; continue; }
     const ok = await db.query(
       `INSERT INTO direct_messages (sender_id, recipient_id, text, shared_content_id)
        SELECT $1, id, $3, $4 FROM creators WHERE id = $2 AND account_status = 'actif' RETURNING id`,
@@ -2050,6 +2083,7 @@ app.post('/api/content/:id/share', requireAuth, async (req, res) => {
     await db.query('INSERT INTO group_messages (group_id, sender_id, text, shared_content_id) VALUES ($1, $2, $3, $4)', [g, req.creatorId, text, item.id]);
     sent++;
   }
+  if (!sent && closed) return res.status(403).json({ error: MESSAGES_OFF });
   // Partager = aussi publier sur son propre compte (republication), sauf sa propre publication.
   let reposted = false;
   if (sent && item.creator_id !== req.creatorId && req.body.repost !== false) {
@@ -2073,7 +2107,7 @@ app.get('/api/creators/:id/public', async (req, res) => {
     ? Boolean(await db.query('SELECT 1 FROM follows WHERE follower_id = $1 AND followed_id = $2', [viewerId, creator.id]))
     : false;
   const contents = await db.all(
-    `SELECT id, title, content_type, created_at, duration_seconds, sale_price, creator_id, visibility_scope, storage_url, light_key, media_width, media_height, text_bg, allow_download, thumb_key, (view_count + read_count) AS view_count,
+    `SELECT id, title, content_type, created_at, duration_seconds, sale_price, creator_id, visibility_scope, storage_url, light_key, media_width, media_height, text_bg, allow_download, comments_off, thumb_key, (view_count + read_count) AS view_count,
             (SELECT COUNT(*)::int FROM content_reposts WHERE content_id = content_items.id) AS repost_count,
             (SELECT COUNT(*)::int FROM content_saves WHERE content_id = content_items.id AND kind = 'favori') AS favorite_count,
             $4::boolean AS creator_monetized,
@@ -2102,7 +2136,9 @@ app.get('/api/creators/:id/public', async (req, res) => {
     primaryContentType: creator.primary_content_type,
     photoUrl: await createDownloadUrl(creator.photo_url).catch(() => null),
     subscriberCount: !creator.subscriber_count_hidden || viewerId === creator.id ? followers.total : null,
-    followersListPublic: Boolean(creator.subscriber_count_public && !creator.subscriber_count_hidden),
+    followersListPublic: !creator.followers_hidden && !creator.subscriber_count_hidden,
+    messagesOff: viewerId !== creator.id && Boolean(creator.messages_off_at) && await messagesClosed(viewerId, creator.id),
+    callsOff: viewerId !== creator.id && Boolean(creator.calls_off_at) && await callsClosed(viewerId, creator.id),
     likesTotal: await likesReceived(creator.id),
     isFollowing,
     isMe: viewerId === creator.id,
@@ -2117,7 +2153,7 @@ app.get('/api/creators/:id/public', async (req, res) => {
         const a = access.get(c.id);
         out.push({ id: c.id, title: c.title, content_type: c.content_type, created_at: c.created_at, visibility_scope: c.visibility_scope,
                    duration_seconds: c.duration_seconds, price: a.price, for_sale: a.forSale, locked: a.locked,
-                   like_count: c.like_count, comment_count: c.comment_count, repost_count: c.repost_count, favorite_count: c.favorite_count, creator_monetized: c.creator_monetized, text_bg: c.text_bg, text_only: c.storage_url === '', allow_download: c.allow_download,
+                   like_count: c.like_count, comment_count: c.comment_count, repost_count: c.repost_count, favorite_count: c.favorite_count, creator_monetized: c.creator_monetized, text_bg: c.text_bg, text_only: c.storage_url === '', allow_download: c.allow_download, comments_off: c.comments_off, creator_messages_off: Boolean(creator.messages_off_at),
                    view_count: Number(c.view_count) || 0, thumbUrl: c.thumb_key ? await createDownloadUrl(c.thumb_key).catch(() => null) : null,
                    creator_earns: Boolean(c.creator_monetized && creatorPremium),
                    fileUrl: a.locked ? null : await createDownloadUrl(c.storage_url).catch(() => null),
@@ -2214,6 +2250,8 @@ app.get('/api/content/:id/comments', async (req, res) => {
   // Connecté ou pas : la session sert seulement à savoir quels commentaires on a déjà aimés.
   const v = optionalViewerId(req);
   const me = /^[0-9a-f-]{36}$/i.test(String(v || '')) ? v : null;
+  const post = await db.query('SELECT comments_off FROM content_items WHERE id = $1', [req.params.id]);
+  if (post && post.comments_off) return res.json({ comments: [], closed: true });
   const comments = await db.all(
     `SELECT cc.id, cc.text, cc.created_at, cc.creator_id, cr.name AS creator_name, cc.parent_id, cc.media_type, cc.media_key, cc.media_seconds,
             (SELECT COUNT(*)::int FROM comment_likes l WHERE l.comment_id = cc.id) AS like_count,
@@ -2262,8 +2300,9 @@ app.post('/api/content/:id/comments', requireAuth, async (req, res) => {
     if (type === 'audio') media.seconds = Math.max(1, Math.min(120, Math.round(Number(req.body.mediaSeconds) || 1)));
   }
   if (!text && !media.type) return res.status(400).json({ error: 'Commentaire vide.' });
-  const target = await db.query('SELECT creator_id FROM content_items WHERE id = $1', [req.params.id]);
+  const target = await db.query('SELECT creator_id, comments_off FROM content_items WHERE id = $1', [req.params.id]);
   if (!target) return res.status(404).json({ error: 'Contenu introuvable.' });
+  if (target.comments_off) return res.status(403).json({ error: "L'auteur a désactivé les commentaires de cette publication." });
   if (await isBlockedBetween(req.creatorId, target.creator_id)) return res.status(403).json({ error: 'Tu ne peux pas commenter ce contenu.' });
   // Réponse à un commentaire : elle se range sous le commentaire principal (un seul niveau de réponses).
   let parentId = null, parent = null;
@@ -2490,10 +2529,10 @@ advertiseRoutes.register({ app, db, requireAdminPrincipal, requireAdminPermissio
 // Lecteur de musique : paroles des chansons (écrites par le créateur ou automatiques).
 const music = musicRoutes.register({ app, db, requireAuth, optionalViewerId });
 securityRoutes.register({ app, db, requireAdminPermission, security, notify });
-const chat = chatRoutes.register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, notify, groupsOpen: (req) => pin.groupsOpen(req), invited: (id) => appels.invited(id) });
-const appels = appelsRoutes.register({ app, db, requireAuth, rateLimit, isBlockedBetween, push, fcm, maxPeople: chatRoutes.MAX_CALL_PARTICIPANTS });
+const chat = chatRoutes.register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, messagesClosed, MESSAGES_OFF, notify, groupsOpen: (req) => pin.groupsOpen(req), invited: (id) => appels.invited(id) });
+const appels = appelsRoutes.register({ app, db, requireAuth, rateLimit, isBlockedBetween, callsClosed, push, fcm, maxPeople: chatRoutes.MAX_CALL_PARTICIPANTS });
 const watch = watchRoutes.register({ app, db, requireAdminPermission, requireAdminPrincipal, createDownloadUrl, STORAGE_CONNECTED });
-statusRoutes.register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, notify, STORAGE_CONNECTED, watch });
+statusRoutes.register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, messagesClosed, MESSAGES_OFF, notify, STORAGE_CONNECTED, watch });
 const engage = engageRoutes.register({ app, db, requireAuth, requireAdminPrincipal, optionalViewerId, verifySessionToken, signSessionToken, notify, feedItems, security,
   createSession: (id, rq) => sessions.createSession(id, rq).catch(() => null) });
 // 🌐 Zando : vendeurs et livreurs ; recherche dans les messages.
@@ -2562,7 +2601,7 @@ async function parseSalePrice(raw, creatorId) {
 app.get('/api/my/content', requireAuth, async (req, res) => {
   const items = await db.all(
     `SELECT c.id, c.title, c.content_type, c.visibility_scope, c.created_at, (c.view_count + c.read_count) AS view_count, c.duration_seconds, c.sale_price, c.ai_generated,
-            c.text_bg, (c.storage_url = '') AS text_only, (c.thumb_key IS NOT NULL) AS has_thumb, c.storage_url, c.media_width, c.media_height, c.allow_download,
+            c.text_bg, (c.storage_url = '') AS text_only, (c.thumb_key IS NOT NULL) AS has_thumb, c.storage_url, c.media_width, c.media_height, c.allow_download, c.comments_off,
             (SELECT COUNT(*)::int FROM content_access WHERE content_id = c.id) AS sales_count,
             (SELECT COUNT(*)::int FROM content_likes WHERE content_id = c.id) AS like_count
      FROM content_items c WHERE c.creator_id = $1 AND c.status = 'actif' ORDER BY c.created_at DESC`,
@@ -2599,10 +2638,12 @@ app.patch('/api/my/content/:id', requireAuth, async (req, res) => {
   const updated = await db.query(
     `UPDATE content_items SET title = COALESCE($1, title), visibility_scope = COALESCE($2, visibility_scope), edited_at = now(),
             sale_price = CASE WHEN $5::boolean THEN sale_price ELSE $6::numeric END,
-            allow_download = COALESCE($7::boolean, allow_download)
+            allow_download = COALESCE($7::boolean, allow_download),
+            comments_off = COALESCE(NOT $8::boolean, comments_off)
      WHERE id = $3 AND creator_id = $4 AND status = 'actif' RETURNING id`,
     [title, scope || null, req.params.id, req.creatorId, Boolean(sale.skip), sale.skip ? null : sale.value,
-     typeof req.body.allowDownload === 'boolean' ? req.body.allowDownload : null]
+     typeof req.body.allowDownload === 'boolean' ? req.body.allowDownload : null,
+     typeof req.body.allowComments === 'boolean' ? req.body.allowComments : null]
   );
   if (!updated) return res.status(404).json({ error: 'Publication introuvable.' });
   res.json({ updated: true });
@@ -2628,7 +2669,9 @@ app.get('/api/creators/me/followers', requireAuth, async (req, res) => {
   const { limit, offset } = followersPage(req);
   const total = await db.query('SELECT COUNT(*)::int AS n FROM follows WHERE followed_id = $1', [req.creatorId]);
   const followers = await db.all(
-    `SELECT cr.id, cr.name, cr.country_code, cr.photo_url FROM follows f JOIN creators cr ON cr.id = f.follower_id
+    `SELECT cr.id, cr.name, cr.country_code, cr.photo_url,
+            EXISTS (SELECT 1 FROM follows x WHERE x.follower_id = $1 AND x.followed_id = cr.id) AS following
+     FROM follows f JOIN creators cr ON cr.id = f.follower_id
      WHERE f.followed_id = $1 ORDER BY f.created_at DESC LIMIT $2 OFFSET $3`,
     [req.creatorId, limit, offset]
   );
@@ -2636,19 +2679,21 @@ app.get('/api/creators/me/followers', requireAuth, async (req, res) => {
   res.json({ followers, total: total.n, offset });
 });
 
-// Abonnés d'un créateur (avec photos) : visibles si le créateur affiche son nombre d'abonnés, ou pour lui-même.
-app.get('/api/creators/:id/followers', async (req, res) => {
+// Abonnés d'un compte, un par un : visibles par toute personne connectée, sauf si ce compte a fermé sa liste dans son profil.
+app.get('/api/creators/:id/followers', requireAuth, async (req, res) => {
   if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(400).json({ error: 'Identifiant invalide.' });
-  const viewerId = optionalViewerId(req);
-  const creator = await db.query("SELECT id, subscriber_count_public FROM creators WHERE id = $1 AND account_status = 'actif'", [req.params.id]);
-  if (!creator) return res.status(404).json({ error: 'Compte introuvable.' });
-  if (!creator.subscriber_count_public && viewerId !== creator.id) return res.status(403).json({ error: 'Ce créateur garde la liste de ses abonnés privée.' });
+  const viewerId = req.creatorId;
+  const creator = await db.query("SELECT id, followers_hidden OR subscriber_count_hidden AS closed FROM creators WHERE id = $1 AND account_status = 'actif'", [req.params.id]);
+  if (!creator || await isBlockedBetween(viewerId, creator.id)) return res.status(404).json({ error: 'Compte introuvable.' });
+  if (creator.closed && viewerId !== creator.id) return res.status(403).json({ error: 'Ce créateur garde la liste de ses abonnés privée.' });
   const { limit, offset } = followersPage(req);
-  const total = await db.query(
-    "SELECT COUNT(*)::int AS n FROM follows f JOIN creators cr ON cr.id = f.follower_id WHERE f.followed_id = $1 AND cr.account_status = 'actif'", [creator.id]);
+  // Une personne bloquée (dans un sens ou dans l'autre) n'apparaît pas.
+  const shown = `f.followed_id = $1 AND cr.account_status = 'actif'
+       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = cr.id AND b.blocked_id = $2) OR (b.blocker_id = $2 AND b.blocked_id = cr.id))`;
+  const total = await db.query(`SELECT COUNT(*)::int AS n FROM follows f JOIN creators cr ON cr.id = f.follower_id WHERE ${shown}`, [creator.id, viewerId]);
   const followers = await db.all(
-    `SELECT cr.id, cr.name, cr.country_code, cr.photo_url FROM follows f JOIN creators cr ON cr.id = f.follower_id
-     WHERE f.followed_id = $1 AND cr.account_status = 'actif' ORDER BY f.created_at DESC LIMIT $2 OFFSET $3`, [creator.id, limit, offset]);
+    `SELECT cr.id, cr.name, cr.country_code, cr.photo_url, EXISTS (SELECT 1 FROM follows x WHERE x.follower_id = $2 AND x.followed_id = cr.id) AS following
+     FROM follows f JOIN creators cr ON cr.id = f.follower_id WHERE ${shown} ORDER BY f.created_at DESC LIMIT $3 OFFSET $4`, [creator.id, viewerId, limit, offset]);
   for (const f of followers) { f.photoUrl = await createDownloadUrl(f.photo_url).catch(() => null); delete f.photo_url; }
   res.json({ followers, total: total.n, offset });
 });
@@ -2795,6 +2840,7 @@ app.post('/api/calls', requireAuth, async (req, res) => {
   const callee = await db.query("SELECT id FROM creators WHERE id = $1 AND account_status = 'actif'", [calleeId]);
   if (!callee) return res.status(404).json({ error: 'Compte introuvable.' });
   if (await isBlockedBetween(req.creatorId, calleeId)) return res.status(403).json({ error: 'Tu ne peux pas appeler ce compte.' });
+  if (!projetsRoutes.espaceOf(req.body.space) && await callsClosed(req.creatorId, calleeId)) return res.status(403).json({ error: CALLS_OFF });
   // Un ancien appel resté « en sonnerie » est considéré comme manqué.
   await db.query(
     "UPDATE calls SET status = 'missed', updated_at = now() WHERE status = 'ringing' AND created_at < now() - interval '60 seconds'"
@@ -3001,9 +3047,12 @@ app.get('/api/messages/:withCreatorId', requireAuth, async (req, res) => {
   );
   for (const m of messages) await chat.withUrls(m);
   await db.query('UPDATE direct_messages SET read_at = now() WHERE recipient_id = $1 AND sender_id = $2 AND read_at IS NULL AND space IS NOT DISTINCT FROM $3', [req.creatorId, req.params.withCreatorId, projetsRoutes.espaceOf(req.query.space)]);
-  const other = await db.query('SELECT last_seen_at FROM creators WHERE id = $1', [req.params.withCreatorId]).catch(() => null);
+  const other = await db.query('SELECT last_seen_at, messages_off_at, calls_off_at FROM creators WHERE id = $1', [req.params.withCreatorId]).catch(() => null);
+  const ici = !projetsRoutes.espaceOf(req.query.space); // messages ou appels fermés : l'application le dit dans la conversation
+  const messagesOff = Boolean(ici && other && other.messages_off_at && await messagesClosed(req.creatorId, req.params.withCreatorId));
+  const callsOff = Boolean(ici && other && other.calls_off_at && await callsClosed(req.creatorId, req.params.withCreatorId));
   const live = other && isOnline(other.last_seen_at); // en ligne : l'heure change sans arrêt, elle n'est pas envoyée (sinon tout repart à chaque fois)
-  res.json({ messages, contact: other ? { online: live, lastSeen: live ? null : other.last_seen_at } : null });
+  res.json({ messages, contact: other ? { online: live, lastSeen: live ? null : other.last_seen_at, messagesOff, callsOff } : null });
 });
 
 // Derniers messages avec une personne : réponse directe depuis une notification, sans ouvrir la conversation.
@@ -3020,6 +3069,7 @@ app.get('/api/messages/:withCreatorId/recent', requireAuth, async (req, res) => 
 app.post('/api/messages/:withCreatorId', requireAuth, async (req, res) => {
   const { text, audioKey } = req.body;
   const space = projetsRoutes.espaceOf(req.body.space), link = `${{ zando: 'zandodm', projets: 'projetdm' }[space] || 'dm'}:${req.creatorId}`, mark = space === 'zando' ? '🌐 Zando · ' : space ? '🤝 Entrepreneurs · ' : '';
+  if (!space && await messagesClosed(req.creatorId, req.params.withCreatorId)) return res.status(403).json({ error: MESSAGES_OFF });
   if (audioKey) {
     // Message vocal : la clé doit avoir été délivrée à cet expéditeur.
     if (!String(audioKey).startsWith(`${req.creatorId}/`)) return res.status(403).json({ error: 'Message vocal non autorisé.' });

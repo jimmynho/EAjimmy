@@ -81,7 +81,7 @@ const MIGRATIONS = [
   'ALTER TABLE group_messages ADD COLUMN IF NOT EXISTS shared_content_id UUID REFERENCES content_items(id) ON DELETE SET NULL',
 ];
 
-function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, notify, groupsOpen = async () => true, invited = async () => [] }) {
+function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, messagesClosed = async () => false, MESSAGES_OFF = '', notify, groupsOpen = async () => true, invited = async () => [] }) {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const checkId = (req, res, next) => (UUID_RE.test(req.params.id) ? next() : res.status(400).json({ error: 'Identifiant invalide.' }));
   const uuids = (list) => [...new Set((Array.isArray(list) ? list : []).map(String).filter((x) => UUID_RE.test(x)))];
@@ -145,13 +145,16 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
     if (!name) return res.status(400).json({ error: 'Donne un nom au groupe.' });
     const members = uuids(req.body.memberIds).filter((id) => id !== req.creatorId).slice(0, MAX_GROUP_MEMBERS - 1);
     if (!members.length) return res.status(400).json({ error: 'Ajoute au moins une personne au groupe.' });
+    const fermes = new Set(); // personnes qui ne reçoivent pas de messages privés : elles ne sont pas ajoutées
+    if (!espaceOf(req.body.space)) for (const id of members) if (await messagesClosed(req.creatorId, id)) fermes.add(id);
+    if (fermes.size === members.length) return res.status(403).json({ error: MESSAGES_OFF });
     const group = await db.query('INSERT INTO chat_groups (name, owner_id, space) VALUES ($1, $2, $3) RETURNING id', [name, req.creatorId, espaceOf(req.body.space)]);
     const espace = espaceOf(req.body.space);
     await db.query("INSERT INTO chat_group_members (group_id, creator_id, role) VALUES ($1, $2, 'admin')", [group.id, req.creatorId]);
     const me = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
     let added = 0;
     for (const id of members) {
-      if (await isBlockedBetween(req.creatorId, id)) continue;
+      if (fermes.has(id) || await isBlockedBetween(req.creatorId, id)) continue;
       const r = await db.query(
         `INSERT INTO chat_group_members (group_id, creator_id) SELECT $1, id FROM creators WHERE id = $2 AND account_status = 'actif'
          ON CONFLICT DO NOTHING RETURNING creator_id`, [group.id, id]);
@@ -196,10 +199,11 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
     const group = await db.query('SELECT name, space FROM chat_groups WHERE id = $1', [req.params.id]);
     const count = await db.query('SELECT COUNT(*)::int AS n FROM chat_group_members WHERE group_id = $1', [req.params.id]);
     const adder = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
-    let added = 0;
+    let added = 0, closed = 0;
     for (const id of uuids(req.body.memberIds)) {
       if (count.n + added >= MAX_GROUP_MEMBERS) break;
       if (await isBlockedBetween(req.creatorId, id)) continue;
+      if (!group.space && await messagesClosed(req.creatorId, id)) { closed++; continue; }
       const r = await db.query(
         `INSERT INTO chat_group_members (group_id, creator_id) SELECT $1, id FROM creators WHERE id = $2 AND account_status = 'actif'
          ON CONFLICT DO NOTHING RETURNING creator_id`, [req.params.id, id]);
@@ -210,6 +214,7 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
         await notify(id, 'groupe', group.space ? `🤝 ${adder.name} t'invite à l'entretien « ${group.name} ».` : `👥 ${adder.name} t'a ajouté(e) au groupe « ${group.name} ».`, `${group.space ? 'projetgroup' : 'group'}:${req.params.id}`);
       }
     }
+    if (!added && closed) return res.status(403).json({ error: MESSAGES_OFF });
     res.json({ added });
   });
 
@@ -315,9 +320,10 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
     if (!creators.length && !groups.length) return res.status(400).json({ error: 'Choisis au moins une personne ou un groupe.' });
     if (creators.length + groups.length > MAX_FORWARD_TARGETS) return res.status(400).json({ error: `${MAX_FORWARD_TARGETS} destinataires au maximum.` });
     const me = await db.query('SELECT name FROM creators WHERE id = $1', [req.creatorId]);
-    let sent = 0;
+    let sent = 0, closed = 0;
     for (const to of creators) {
       if (await isBlockedBetween(req.creatorId, to)) continue;
+      if (await messagesClosed(req.creatorId, to)) { closed++; continue; }
       const ok = await db.query(
         `INSERT INTO direct_messages (sender_id, recipient_id, text, audio_key, file_key, file_name, file_mime, file_size, shared_content_id)
          SELECT $1, id, $3, $4, $5, $6, $7, $8, $9 FROM creators WHERE id = $2 AND account_status = 'actif' RETURNING id`,
@@ -332,6 +338,7 @@ function register({ app, db, requireAuth, createDownloadUrl, isBlockedBetween, n
         [g, req.creatorId, src.text || '', src.audio_key, src.file_key, src.file_name, src.file_mime, src.file_size, src.shared_content_id || null]);
       sent++;
     }
+    if (!sent && closed) return res.status(403).json({ error: MESSAGES_OFF });
     res.json({ sent });
   });
 
