@@ -1,14 +1,13 @@
-/* Détecteur de nudité d'Eaji (fil séparé, pour ne jamais ralentir le reste du serveur).
+/* Détecteur de nudité d'Eaji (programme séparé, pour ne jamais ralentir le reste du serveur).
  * Il ne juge pas une tenue : il cherche seulement des seins de femme nus ou des parties génitales visibles.
  * Modèle : NudeNet 320n (notAI-tech), voir nudite-LICENCE.txt. */
-const { parentPort, workerData } = require('worker_threads');
 const ort = require('onnxruntime-node');
 const jpeg = require('jpeg-js');
 const SIZE = 320;
 const CLASSES = ['sexe_couvert', 'visage_f', 'fesses_nues', 'sein_nu', 'sexe_f_nu', 'torse_h_nu', 'anus_nu', 'pieds_nus', 'ventre_couvert', 'pieds_couverts',
   'aisselles_couvertes', 'aisselles_nues', 'visage_h', 'ventre_nu', 'sexe_h_nu', 'anus_couvert', 'sein_couvert', 'fesses_couvertes'];
 let session = null;
-const load = () => session || (session = ort.InferenceSession.create(workerData.model, { intraOpNumThreads: 1, interOpNumThreads: 1, executionMode: 'sequential' }));
+const load = () => session || (session = ort.InferenceSession.create(process.argv[2], { intraOpNumThreads: 1, interOpNumThreads: 1, executionMode: 'sequential' }));
 
 // Image → carré de 320 × 320 (le reste en noir), couleurs entre 0 et 1.
 function tensorOf(buf) {
@@ -40,8 +39,9 @@ async function look(buf) {
   }
   return best;
 }
-parentPort.on('message', async ({ id, images }) => {
+process.on('disconnect', () => process.exit(0)); // serveur arrêté : lui aussi
+process.on('message', async ({ id, images }) => {
   const parts = [];
-  try { for (const b of images) parts.push(await look(Buffer.from(b)).catch(() => null)); parentPort.postMessage({ id, parts }); }
-  catch (e) { parentPort.postMessage({ id, error: e.message }); }
+  try { for (const b of images) parts.push(await look(Buffer.from(b)).catch(() => null)); process.send({ id, parts }); }
+  catch (e) { process.send({ id, error: e.message }); }
 });
