@@ -323,6 +323,8 @@ async function runStartupMigrations() {
     ...engageRoutes.MIGRATIONS,
     ...cyclesRoutes.MIGRATIONS,
     ...advertiseRoutes.MIGRATIONS,
+    // Liens de parrainage et classement (parrainage-routes.js).
+    ...require('./parrainage-routes').MIGRATIONS,
     ...musicRoutes.MIGRATIONS,
     ...accessRoutes.MIGRATIONS,
     // Connexion renforcée de l'administrateur principal (email, empreinte).
@@ -590,6 +592,7 @@ function touchSeen(id) {
   SEEN_CACHE.set(id, now);
   if (SEEN_CACHE.size > 50000) SEEN_CACHE.clear();
   db.query('UPDATE creators SET last_seen_at = now() WHERE id = $1', [id]).catch(() => {});
+  parrainage.touch(id); // jours d'utilisation des personnes invitées
 }
 const ONLINE_SECONDS = 70;
 const isOnline = (t) => Boolean(t && Date.now() - new Date(t).getTime() < ONLINE_SECONDS * 1000);
@@ -2526,6 +2529,8 @@ supportRoutes.register({ app, db, requireAuth, requireAdminPermission, notify, n
   agentReply: (threadId, creatorId) => (agentRef ? agentRef.replyInThread(threadId, creatorId) : Promise.resolve()) });
 // « Annoncer sur Eaji » : page publique pour les entreprises (chiffres d'audience, essai, contact).
 advertiseRoutes.register({ app, db, requireAdminPrincipal, requireAdminPermission, optionalViewerId, rateLimit, notifyAdmins, M: require('./monetization') });
+// 🤝 Parrainage : un lien par compte, qui ouvre le Play Store ; classement dans le tableau de bord.
+const parrainage = require('./parrainage-routes').register({ app, db, requireAuth, requireAdmin, requireAdminPrincipal, rateLimit, notify, notifyAdmins, isLeader: leader.isLeader });
 // Lecteur de musique : paroles des chansons (écrites par le créateur ou automatiques).
 const music = musicRoutes.register({ app, db, requireAuth, optionalViewerId });
 securityRoutes.register({ app, db, requireAdminPermission, security, notify });
@@ -2828,10 +2833,13 @@ app.get('/api/admin/system-status', requireAdminPrincipal, async (req, res) => {
     turn: { provider: turnProvider(), working: turn.some((x) => [].concat(x.urls).some((u) => /^turns?:/.test(u))) },
     pawapay: Boolean(process.env.PAWAPAY_TOKEN), pawapayLive: process.env.PAWAPAY_ENV === 'production',
     paypal: Boolean(process.env.PAYPAL_CLIENT_ID && process.env.PAYPAL_SECRET), paypalLive: process.env.PAYPAL_ENV === 'production',
-    sms: SMS_PROVIDER_CONNECTED, firebase: firebase.enabled(), firebaseMax: Math.max(0, Number(process.env.FIREBASE_SMS_MAX_PER_DAY || 10)), storage: STORAGE_CONNECTED, email: Boolean(process.env.GMAIL_USER || process.env.RESEND_API_KEY || process.env.BREVO_API_KEY),
+    sms: SMS_PROVIDER_CONNECTED, firebase: firebase.enabled(), firebaseMax: Math.max(0, Number(process.env.FIREBASE_SMS_MAX_PER_DAY || 10)), firebaseState: await firebase.state(), storage: STORAGE_CONNECTED, email: Boolean(process.env.GMAIL_USER || process.env.RESEND_API_KEY || process.env.BREVO_API_KEY),
     push: true, // clés de notification créées automatiquement
   });
 });
+
+// Bouton « Tester un SMS » du tableau de bord : le résultat est gardé comme vrai état des SMS.
+app.post('/api/admin/sms-test', requireAdminPrincipal, async (req, res) => { if (req.body && req.body.ok === true) await firebase.noteOk(); res.json({ state: await firebase.state() }); });
 
 app.post('/api/calls', requireAuth, async (req, res) => {
   const { calleeId, kind, offer } = req.body;

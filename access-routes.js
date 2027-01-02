@@ -356,6 +356,7 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, rateLimitPhone, fin
       slog('firebase_autre_numero', 'critique', { creatorId: creator.id, ip: req.ip, detail: 'Mot de passe oublié : code SMS validé pour un AUTRE numéro que celui du compte, refusé.' });
       return res.status(400).json({ error: 'Ce code a été envoyé à un autre numéro que celui du compte.' });
     }
+    if (fb.noteOk) fb.noteOk();
     const temp = await tempFor(creator.id);
     await saveTemp(creator.id, temp);
     slog('mot_de_passe_oublie', 'info', { creatorId: creator.id, ip: req.ip, detail: 'Mot de passe provisoire donné après code SMS (Google)' });
@@ -384,10 +385,14 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, rateLimitPhone, fin
     // Inscription jamais finie : rien à retrouver, la personne recommence avec le même numéro et choisit un nouveau mot de passe.
     if (!creator.first_login_at) return res.status(409).json({ code: 'inscription_pas_finie', error: 'Ton inscription n\'est pas finie. Touche « Créer mon compte » et recommence avec le même numéro : tu choisiras un nouveau mot de passe.' });
     const all = await resetChannels(creator, req, identifier, b.countryCode);
-    const list = ORDER.map((id) => all.find((c) => c.id === id)).filter(Boolean).map((c) => (c.id === 'email' ? { ...c, label: shortMail(creator.email) } : c));
+    const failed = (Array.isArray(b.rates) ? b.rates : []).map(String); // moyens déjà essayés sans résultat (SMS refusé par Google…)
+    const list = ORDER.map((id) => all.find((c) => c.id === id)).filter((c) => c && !failed.includes(c.id)).map((c) => (c.id === 'email' ? { ...c, label: shortMail(creator.email) } : c));
     const others = (id) => list.filter((c) => c.id !== id).map((c) => ({ id: c.id, label: c.label || null }));
     // Demandé à l'administrateur, ou déjà envoyé plusieurs fois sans résultat (mauvaise adresse…) : l'administrateur est prévenu, personne ne reste bloqué.
     const tired = await tooMany(creator.id);
+    // Ce téléphone a déjà ouvert ce compte : deux questions (nom et date de naissance) suffisent, le mot de passe s'affiche ici. L'administrateur n'est plus dérangé.
+    const canAnswer = Boolean(creator.birth_date) && all.some((c) => c.id === 'ecran');
+    if (tired && b.moyen !== 'admin' && canAnswer) return res.json({ questions: true, channel: 'questions', autres: [] });
     if (tired || b.moyen === 'admin') {
       await askAdmin(creator, identifier, req);
       return res.json({ toAdmin: true, channel: 'admin', adminWhatsapp, dejaEnvoye: tired, autres: tired ? [] : others('admin') });
@@ -419,7 +424,8 @@ function register({ app, db, bcrypt, requireAuth, rateLimit, rateLimitPhone, fin
       if (ch.id !== 'appareil') tell(creator.id, 'securite', '🔑 Un nouveau mot de passe vient d\'être envoyé pour ton compte. Si tu n\'as rien demandé, ignore ce message : ton mot de passe actuel marche toujours.', 's-profil');
       return res.json({ sent: true, channel: ch.id, label: ch.label || null, minutes: 30, autres: others(ch.id) });
     }
-    // Aucun moyen (pas d'email, plus de SMS aujourd'hui, aucun autre téléphone) : l'administrateur prend le relais.
+    if (canAnswer) return res.json({ questions: true, channel: 'questions', autres: [] });
+    // Aucun moyen (pas d'email, pas de SMS, aucun autre téléphone, téléphone inconnu du compte) : l'administrateur prend le relais.
     await askAdmin(creator, identifier, req);
     res.json({ toAdmin: true, channel: 'admin', adminWhatsapp, autres: [] });
   });

@@ -31,6 +31,12 @@ function config() {
   };
   return c.apiKey && c.authDomain && c.projectId && c.appId ? c : null;
 }
+// L'application Android (notifications) et le site peuvent être dans deux projets Firebase : les deux sont à Eaji.
+function projects() {
+  const ids = new Set([process.env.FIREBASE_PROJECT_ID]);
+  try { const raw = String(process.env.FIREBASE_SERVICE_ACCOUNT || '').trim(); if (raw) ids.add(JSON.parse(raw.startsWith('{') ? raw : Buffer.from(raw, 'base64').toString('utf8')).project_id); } catch (e) { /* clé illisible : ignorée */ }
+  ids.delete(undefined); return ids;
+}
 const maxPerDay = () => Math.max(0, Number(process.env.FIREBASE_SMS_MAX_PER_DAY || 10));
 
 // Clés publiques de Google qui signent les jetons Firebase (renouvelées par Google ; gardées le temps indiqué).
@@ -61,7 +67,7 @@ async function verifyIdToken(idToken) {
   const ok = crypto.createVerify('RSA-SHA256').update(parts[0] + '.' + parts[1]).verify(pem, Buffer.from(parts[2], 'base64url'));
   if (!ok) throw new Error('jeton : signature fausse');
   const now = Math.floor(Date.now() / 1000);
-  if (p.aud !== cfg.projectId || p.iss !== `https://securetoken.google.com/${cfg.projectId}`) throw new Error('jeton : autre projet');
+  if (!projects().has(p.aud) || p.iss !== `https://securetoken.google.com/${p.aud}`) throw new Error('jeton : autre projet');
   if (!p.sub || typeof p.sub !== 'string') throw new Error('jeton : utilisateur absent');
   if (!(p.exp > now) || !(p.iat <= now + 300) || !(p.auth_time <= now + 300)) throw new Error('jeton expiré');
   if (now - Number(p.auth_time) > 15 * 60) throw new Error('jeton trop ancien');
@@ -74,6 +80,22 @@ function register({ app, db, rateLimit, normalizePhone, finishLogin, security })
   app.get('/api/auth/firebase-config', (req, res) => {
     const c = config();
     res.json(c ? { enabled: true, config: c } : { enabled: false });
+  });
+
+  // Le vrai état des SMS : dernier SMS validé, dernier refus de Google et sa raison (affichés dans le tableau de bord).
+  async function state() {
+    const r = await db.query("SELECT value FROM app_settings WHERE key = 'sms_google'").catch(() => null);
+    try { return r ? JSON.parse(r.value) : {}; } catch (e) { return {}; }
+  }
+  async function remember(patch) {
+    await db.query("INSERT INTO app_settings (key, value, updated_at) VALUES ('sms_google', $1, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()", [JSON.stringify({ ...(await state()), ...patch })]).catch(() => {});
+  }
+  const noteOk = () => remember({ ok: new Date().toISOString() });
+  app.post('/api/auth/sms-refus', rateLimit('smsrefus', 30, 15 * 60 * 1000), async (req, res) => {
+    const code = String((req.body && req.body.code) || 'inconnu').replace(/[^\w\-/:. ]+/g, ' ').trim().slice(0, 160), app2 = Boolean(req.body && req.body.appli);
+    console.error(`[firebase] SMS pas parti (${app2 ? 'application' : 'page'}) : ${code}`);
+    await remember({ refus: new Date().toISOString(), raison: code, par: app2 ? 'application' : 'page' });
+    res.json({ noted: true });
   });
 
   // Peut-on envoyer un SMS Firebase maintenant (Firebase réglé, connexion avec le numéro, limite du jour) ?
@@ -108,10 +130,11 @@ function register({ app, db, rateLimit, normalizePhone, finishLogin, security })
       await (security && security.log ? security.log('firebase_autre_numero', 'critique', { creatorId, ip: req.ip, detail: 'Code SMS validé pour un AUTRE numéro que celui du compte : refusé.' }) : Promise.resolve()).catch(() => {});
       return res.status(401).json({ error: 'Ce code a été envoyé à un autre numéro que celui du compte.' });
     }
+    noteOk();
     res.json(await finishLogin(creatorId, record.id, req));
   });
 
-  return { canUse, noteSent, enabled: () => Boolean(config()), verify: verifyIdToken };
+  return { canUse, noteSent, enabled: () => Boolean(config()), verify: verifyIdToken, state, noteOk };
 }
 
 module.exports = { MIGRATIONS, register, verifyIdToken };
