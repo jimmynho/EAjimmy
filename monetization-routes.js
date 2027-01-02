@@ -1514,7 +1514,7 @@ function register({ app, db, pool, requireAuth, requireAdminPrincipal, optionalV
     await db.query("UPDATE business_ads SET ends_at = LEAST(ends_at, now()) WHERE id = (SELECT target_id FROM payment_requests WHERE id = $1 AND purpose = 'annonce')", [paymentId]);
     await PROMO.refund(db, paymentId);
   }
-  GP.register({ app, db, requireAuth, rateLimit, finalize: finalizePayment, reverse: reverseGoogle, notifyAdmins, isLeader });
+  GP.register({ app, db, requireAuth, requireAdminPrincipal, rateLimit, finalize: finalizePayment, reverse: reverseGoogle, notifyAdmins, isLeader });
 
   // Redemande à pawaPay / PayPal le résultat de chaque tentative (jamais sur la parole de l'utilisateur).
   async function settleAttempt(a) {

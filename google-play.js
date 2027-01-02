@@ -14,8 +14,8 @@ const PACKAGE = 'org.eaji.app';
 const PRICES = [0.5, 1, 2, 3, 5, 10, 15, 20, 30, 50, 75, 100, 200];
 const productId = (usd) => 'eaji_' + String(usd).replace('.', '_');
 const BY_ID = new Map(PRICES.map((p) => [productId(p), p]));
-// Achats possibles avec Google : le numérique seulement. Dépôts et dons n'y passent pas.
-const EXCLUDED = ['depot', 'don'];
+// Achats possibles avec Google : tout le numérique, et le don à Eaji. Un dépôt sur le solde n'y passe pas (il peut être retiré ou envoyé).
+const EXCLUDED = ['depot'];
 const FEE = (() => { const f = Number(process.env.GOOGLE_PLAY_FEE); return f > 0 && f < 1 ? f : 0.15; })();
 
 const MIGRATIONS = [
@@ -57,18 +57,79 @@ async function accessToken() {
   access = { token: d.access_token, until: Date.now() + (Number(d.expires_in) || 3600) * 1000 };
   return access.token;
 }
-async function google(path, method = 'GET') {
-  const r = await fetch(`${BASE}/androidpublisher/v3/applications/${PACKAGE}${path}`, { method, signal: AbortSignal.timeout(15000), headers: { Authorization: 'Bearer ' + await accessToken() } });
+async function google(path, method = 'GET', body = null) {
+  const r = await fetch(`${BASE}/androidpublisher/v3/applications/${PACKAGE}${path}`, { method, signal: AbortSignal.timeout(20000),
+    headers: { Authorization: 'Bearer ' + await accessToken(), ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
   const text = await r.text(); let d = {}; try { d = JSON.parse(text || '{}'); } catch (e) { /* vide */ }
   if (!r.ok) throw Object.assign(new Error('Google Play : ' + ((d.error && d.error.message) || r.status)), { status: r.status });
   return d;
+}
+
+// ---- Les 13 prix chez Google : état, et création depuis le tableau de bord (au lieu de remplir 13 fiches à la main) ----
+const money = (usd) => ({ currencyCode: 'USD', units: String(Math.floor(usd)), nanos: Math.round((usd - Math.floor(usd)) * 1e9) });
+async function storePrices() {
+  const found = new Map(); let next = '';
+  do {
+    const d = await google(`/oneTimeProducts?pageSize=100${next ? '&pageToken=' + encodeURIComponent(next) : ''}`);
+    for (const p of d.oneTimeProducts || []) found.set(p.productId, p);
+    next = d.nextPageToken || '';
+  } while (next);
+  return PRICES.map((usd) => {
+    const p = found.get(productId(usd)), o = ((p && p.purchaseOptions) || []).filter((x) => x.buyOption || !x.rentOption);
+    return { id: productId(usd), usd, state: !p ? 'absent' : o.some((x) => x.state === 'ACTIVE') ? 'actif' : 'inactif', option: o[0] ? o[0].purchaseOptionId : null };
+  });
+}
+async function createPrice(usd) {
+  const id = productId(usd), now = (await storePrices()).find((x) => x.id === id);
+  if (now.state === 'actif') return 'actif';
+  let option = now.option;
+  if (now.state === 'absent') {
+    // Google calcule le prix dans la monnaie de chaque pays, taxes comprises.
+    const c = await google('/pricing:convertRegionPrices', 'POST', { price: money(usd) });
+    const title = `Achat Eaji ${String(usd).replace('.', ',')} $`;
+    option = 'achat';
+    await google(`/onetimeproducts/${id}?allowMissing=true&updateMask=listings,purchaseOptions&regionsVersion.version=${encodeURIComponent(c.regionVersion.version)}`, 'PATCH', {
+      packageName: PACKAGE, productId: id,
+      listings: [
+        { languageCode: 'fr-FR', title, description: "Paiement d'un achat dans Eaji : Premium, compte Entreprise, publicité, cadeau ou contenu." },
+        { languageCode: 'en-US', title: `Eaji purchase $${usd}`, description: 'Payment for a purchase in Eaji: Premium, Business account, advertising, gift or content.' }],
+      purchaseOptions: [{ purchaseOptionId: option, buyOption: { legacyCompatible: true, multiQuantityEnabled: false },
+        regionalPricingAndAvailabilityConfigs: Object.values(c.convertedRegionPrices || {}).map((x) => ({ regionCode: x.regionCode, price: x.price, availability: 'AVAILABLE' })),
+        newRegionsConfig: { usdPrice: c.convertedOtherRegionsPrice.usdPrice, eurPrice: c.convertedOtherRegionsPrice.eurPrice, availability: 'AVAILABLE' } }],
+    });
+  }
+  await google(`/oneTimeProducts/${id}/purchaseOptions:batchUpdateStates`, 'POST',
+    { requests: [{ activatePurchaseOptionRequest: { packageName: PACKAGE, productId: id, purchaseOptionId: option } }] });
+  return 'actif';
+}
+// La raison d'un refus de Google, en mots simples.
+function explain(e) {
+  const m = String((e && e.message) || e);
+  if (/has not been used|is disabled|SERVICE_DISABLED/i.test(m)) return 'Dans Google Cloud, active « Google Play Android Developer API », puis réessaie dans 5 minutes.';
+  if (/refuse le compte de service/.test(m)) return 'La clé du compte de service est refusée par Google : refais une clé JSON et remplace GOOGLE_PLAY_SERVICE_ACCOUNT.';
+  if (e && (e.status === 401 || e.status === 403)) return 'Dans la Play Console > Utilisateurs et autorisations, le compte de service doit avoir : « Afficher les données financières », « Gérer les commandes et les abonnements » et « Gérer la présence sur le Play Store ». Google peut mettre quelques heures à les activer.';
+  if (e && e.status === 404) return "Google ne trouve pas encore l'application avec le paiement : envoie d'abord la version 3.2.0 en test interne.";
+  return m;
 }
 
 // Prix Google pour un montant : le même, sinon le plus proche au-dessus (toujours montré avant l'achat).
 const priceFor = (usd) => PRICES.find((p) => p + 0.001 >= Number(usd)) || null;
 
 // finalize(paymentId, preuve, { net, brut, test }) : active l'achat une seule fois. reverse(paymentId) : achat remboursé par Google.
-function register({ app, db, requireAuth, rateLimit, finalize, reverse, notifyAdmins, isLeader }) {
+function register({ app, db, requireAuth, requireAdminPrincipal, rateLimit, finalize, reverse, notifyAdmins, isLeader }) {
+  // Tableau de bord, administrateur principal : la liaison avec Google marche-t-elle, et les 13 prix sont-ils prêts ?
+  app.get('/api/admin/google-play', requireAdminPrincipal, async (req, res) => {
+    if (!configured()) return res.json({ configured: false, prices: PRICES.map((usd) => ({ id: productId(usd), usd })) });
+    try { res.json({ configured: true, account: account.email, fee: FEE, prices: await storePrices() }); }
+    catch (e) { res.json({ configured: true, account: account.email, fee: FEE, error: explain(e), detail: String(e.message || '').slice(0, 300) }); }
+  });
+  app.post('/api/admin/google-play/prices', requireAdminPrincipal, async (req, res) => {
+    if (!configured()) return res.status(503).json({ error: "Le paiement Google n'est pas encore activé." });
+    const usd = Number(req.body && req.body.usd);
+    if (!PRICES.includes(usd)) return res.status(400).json({ error: 'Prix inconnu.' });
+    try { res.json({ id: productId(usd), state: await createPrice(usd) }); }
+    catch (e) { console.warn('[Eaji] Prix Google', productId(usd), ':', e.message); res.status(502).json({ error: explain(e), detail: String(e.message || '').slice(0, 300) }); }
+  });
   const hash = (t) => crypto.createHash('sha256').update(t).digest('hex');
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
